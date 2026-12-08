@@ -10,7 +10,7 @@ from typing import List, Sequence
 
 import numpy as np
 
-from .base import BaseOVModel, Prediction
+from .base import BaseOVModel, Prediction, forward_context, resolve_dtype, to_numpy
 
 
 class OmDetTurboModel(BaseOVModel):
@@ -23,6 +23,7 @@ class OmDetTurboModel(BaseOVModel):
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
         self._torch = torch
+        self._dtype = resolve_dtype(torch, self.device)
         self.processor = AutoProcessor.from_pretrained(self.source)
         model = AutoModelForZeroShotObjectDetection.from_pretrained(self.source)
         self.model = model.to(self.device).eval()
@@ -43,7 +44,7 @@ class OmDetTurboModel(BaseOVModel):
         img = Image.fromarray(np.asarray(image_rgb, dtype=np.uint8))
         text_arg = [classes] if classes and isinstance(classes[0], str) else classes
         inputs = self.processor(images=img, text=text_arg, return_tensors="pt").to(self.device)
-        with torch.no_grad():
+        with forward_context(torch, self.device, self._dtype):
             outputs = self.model(**inputs)
         target = torch.tensor([[img.height, img.width]], device=self.device)
         post_fn = self.processor.post_process_grounded_object_detection
@@ -56,8 +57,8 @@ class OmDetTurboModel(BaseOVModel):
             nms_threshold=0.5,
             **{label_kwarg: [classes]},
         )[0]
-        boxes = post["boxes"].detach().cpu().numpy()
-        scores = post["scores"].detach().cpu().numpy()
+        boxes = to_numpy(post["boxes"])
+        scores = to_numpy(post["scores"])
         # 'classes'/'labels' vem como texto; mapeia de volta ao índice do prompt
         text_labels = post.get("classes", post.get("text_labels", post.get("labels")))
         index = {c.strip().lower(): i for i, c in enumerate(classes)}

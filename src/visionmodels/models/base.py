@@ -13,6 +13,7 @@ para que o `registry` carregue em ambientes sem GPU/pesos (testes unitários).
 """
 from __future__ import annotations
 
+import contextlib
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -21,6 +22,44 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 
 from ..eval.mask_to_bbox import mask_to_bbox
+
+
+# --------------------------------------------------------------------------
+# Utilidades de precisão/dispositivo compartilhadas pelos wrappers
+# (torch é passado como argumento — base.py NUNCA importa torch no topo).
+# --------------------------------------------------------------------------
+def resolve_dtype(torch, device: str):
+    """BF16 nativo em CUDA com suporte (Blackwell/Ampere+); senão float32.
+
+    Preserva 100% de compatibilidade com V100 sm_70 (sem BF16) e CPU.
+    """
+    if str(device).startswith("cuda") and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float32
+
+
+@contextlib.contextmanager
+def forward_context(torch, device: str, dtype):
+    """`inference_mode()` + `autocast("cuda", dtype)` quando em CUDA."""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(torch.inference_mode())
+        if str(device).startswith("cuda") and dtype is not None and dtype != torch.float32:
+            stack.enter_context(torch.amp.autocast("cuda", dtype=dtype))
+        yield
+
+
+def to_numpy(x):
+    """Tensor/qualquer -> np.ndarray, com cast seguro de bf16/fp16 -> fp32.
+
+    numpy NÃO suporta bfloat16: floats são promovidos a float32; bool/uint8
+    (máscaras) e inteiros são preservados como estão.
+    """
+    if hasattr(x, "detach"):
+        t = x.detach().cpu()
+        if hasattr(t, "is_floating_point") and t.is_floating_point():
+            t = t.float()  # bf16/fp16 -> fp32
+        return t.numpy()
+    return np.asarray(x)
 
 
 def xywh_to_xyxy(box: Sequence[float]) -> np.ndarray:

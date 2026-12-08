@@ -116,10 +116,15 @@ def run_condition_shard(
         meta = json.loads(done_path.read_text(encoding="utf-8"))
         meta["recomputed"] = False
         meta["cache_path"] = str(cache_path)
+        print(f"[{model.key} | {cond}] resume: shard já concluído ({meta.get('n')} imgs)", flush=True)
         return meta
 
+    import time as _time
+
     records, psnrs, ssims = [], [], []
-    for s in shard:
+    n_total = len(shard)
+    t0 = _time.perf_counter()
+    for i, s in enumerate(shard, 1):
         img = load_image_rgb(s.path)
         deg = apply_condition(img, cond, s.image_id)
         pred = model.predict(deg, prompts, conf_threshold=cache_io.CACHE_CONF_THRESHOLD)
@@ -128,6 +133,9 @@ def run_condition_shard(
         if compute_iqa and cond != "clean" and deg.shape == img.shape:
             psnrs.append(psnr(img, deg))
             ssims.append(ssim(img, deg))
+        if i % 25 == 0 or i == n_total:
+            el = _time.perf_counter() - t0
+            print(f"[{model.key} | {cond}] {i}/{n_total} ({el:.1f}s, {el / i:.3f} s/img)", flush=True)
 
     n = cache_io.write_jsonl_zst(cache_path, records)
     meta = {"n": n, "recomputed": True, "cache_path": str(cache_path)}
@@ -318,8 +326,8 @@ def main() -> None:
         shard_idx=args.shard_idx, num_shards=args.num_shards,
         resume=args.resume, compute_iqa=args.compute_iqa, device=args.device,
     )
-    print(json.dumps(summary["conditions"], indent=2, ensure_ascii=False)[:2000])
-    print(f"[done] summary -> {summary['summary_path']}")
+    print(json.dumps(summary["conditions"], indent=2, ensure_ascii=False)[:2000], flush=True)
+    print(f"[done] summary -> {summary['summary_path']}", flush=True)
 
 
 if __name__ == "__main__":

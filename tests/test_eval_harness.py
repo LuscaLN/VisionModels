@@ -64,6 +64,21 @@ def test_registry_unknown_key():
         build("inexistente")
 
 
+def test_to_numpy_bfloat16_safe():
+    """numpy não suporta bf16: to_numpy deve promover a float32; bool preservado."""
+    torch = pytest.importorskip("torch")
+    from visionmodels.models.base import to_numpy
+
+    t = torch.tensor([0.5, 1.5], dtype=torch.bfloat16)
+    arr = to_numpy(t)
+    assert arr.dtype == np.float32
+    assert arr == pytest.approx([0.5, 1.5], abs=1e-2)
+    # máscara booleana preservada (sem cast para float)
+    m = torch.tensor([[True, False]], dtype=torch.bool)
+    out = to_numpy(m)
+    assert out.dtype == np.bool_ and out.tolist() == [[True, False]]
+
+
 # ==========================================================================
 # 2. Prediction (contrato unificado + máscara -> bbox)
 # ==========================================================================

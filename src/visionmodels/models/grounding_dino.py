@@ -11,7 +11,7 @@ from typing import List, Sequence
 
 import numpy as np
 
-from .base import BaseOVModel, Prediction
+from .base import BaseOVModel, Prediction, forward_context, resolve_dtype, to_numpy
 
 # margem conservadora de tokens (BERT=512 no G-DINO base, mas o encoder de texto
 # original foi treinado com captions curtos; chunking evita truncamento silencioso).
@@ -33,6 +33,7 @@ class GroundingDinoModel(BaseOVModel):
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
         self._torch = torch
+        self._dtype = resolve_dtype(torch, self.device)
         self.processor = AutoProcessor.from_pretrained(self.source)
         model = AutoModelForZeroShotObjectDetection.from_pretrained(self.source)
         self.model = model.to(self.device).eval()
@@ -67,7 +68,7 @@ class GroundingDinoModel(BaseOVModel):
         for base_idx, chunk in _chunks(prompts, _MAX_PROMPTS_PER_CHUNK):
             text = ". ".join(p.strip().lower() for p in chunk) + " ."
             inputs = self.processor(images=img, text=text, return_tensors="pt").to(self.device)
-            with torch.no_grad():
+            with forward_context(torch, self.device, self._dtype):
                 outputs = self.model(**inputs)
             post = self.processor.post_process_grounded_object_detection(
                 outputs,
@@ -76,8 +77,8 @@ class GroundingDinoModel(BaseOVModel):
                 text_threshold=conf_threshold,
                 target_sizes=target,
             )[0]
-            boxes = post["boxes"].detach().cpu().numpy()
-            scores = post["scores"].detach().cpu().numpy()
+            boxes = to_numpy(post["boxes"])
+            scores = to_numpy(post["scores"])
             phrases = post.get("text_labels", post.get("labels", []))
             for b, s, ph in zip(boxes, scores, phrases):
                 local = self._match_label(str(ph), chunk)

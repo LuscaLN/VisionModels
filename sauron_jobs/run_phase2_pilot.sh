@@ -24,12 +24,13 @@ fi
 DATASET="lvis_minival_federated"
 OUT="results/phase2_pilot"
 CONDS="clean jpeg:2 jpeg:5 low_light:3 defocus_blur:3 realesrgan:moderate"
-MODELS="sam3 owlv2_base grounding_dino_base omdet_turbo"
+# ordem: 3 multi-classe rápidos primeiro (salvam cache cedo); SAM 3 otimizado por último
+MODELS="owlv2_base grounding_dino_base omdet_turbo sam3"
 
 for m in $MODELS; do
   echo "## modelo: $m"
   # shellcheck disable=SC2086
-  python scripts/run_benchmark.py \
+  python -u scripts/run_benchmark.py \
     --model "$m" \
     --dataset "$DATASET" \
     --max-images 200 \
@@ -40,6 +41,6 @@ for m in $MODELS; do
 done
 
 echo "## consolidação do piloto"
-python scripts/aggregate_pilot.py --in-dir "$OUT" --out "$OUT"
+python -u scripts/aggregate_pilot.py --in-dir "$OUT" --out "$OUT"
 
 echo "=== PILOTO concluido -> $OUT/pilot_summary.(md|json) ==="
