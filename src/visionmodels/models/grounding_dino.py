@@ -78,7 +78,7 @@ class GroundingDinoModel(BaseOVModel):
             )[0]
             boxes = post["boxes"].detach().cpu().numpy()
             scores = post["scores"].detach().cpu().numpy()
-            phrases = post.get("labels", post.get("text_labels", []))
+            phrases = post.get("text_labels", post.get("labels", []))
             for b, s, ph in zip(boxes, scores, phrases):
                 local = self._match_label(str(ph), chunk)
                 if local < 0:

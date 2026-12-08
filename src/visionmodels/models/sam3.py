@@ -22,6 +22,10 @@ def _hf_token() -> Optional[str]:
     return os.environ.get("HF_TOKEN") or None
 
 
+def _to_numpy(x):
+    return x.detach().cpu().numpy() if hasattr(x, "detach") else np.asarray(x)
+
+
 class Sam3Model(BaseOVModel):
     produces_masks = True
 
@@ -94,8 +98,8 @@ class Sam3Model(BaseOVModel):
             res = self.processor.post_process_instance_segmentation(
                 outputs, threshold=conf_threshold, target_sizes=[(img.height, img.width)]
             )[0]
-            masks = np.asarray(res["masks"])  # (K, H, W) bool/uint8
-            inst_scores = np.asarray(res["scores"]).reshape(-1)
+            masks = _to_numpy(res["masks"])  # (K, H, W) bool/uint8
+            inst_scores = _to_numpy(res["scores"]).reshape(-1)
             if masks.ndim == 2:
                 masks = masks[None]
             for m, s in zip(masks, inst_scores):

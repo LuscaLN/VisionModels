@@ -5,6 +5,7 @@ labels de texto por imagem e devolve caixas com o índice da classe consultada.
 """
 from __future__ import annotations
 
+import inspect
 from typing import List, Sequence
 
 import numpy as np
@@ -40,16 +41,20 @@ class OmDetTurboModel(BaseOVModel):
         torch = self._torch
         classes = list(prompts)
         img = Image.fromarray(np.asarray(image_rgb, dtype=np.uint8))
-        inputs = self.processor(images=img, text=classes, return_tensors="pt").to(self.device)
+        text_arg = [classes] if classes and isinstance(classes[0], str) else classes
+        inputs = self.processor(images=img, text=text_arg, return_tensors="pt").to(self.device)
         with torch.no_grad():
             outputs = self.model(**inputs)
         target = torch.tensor([[img.height, img.width]], device=self.device)
-        post = self.processor.post_process_grounded_object_detection(
+        post_fn = self.processor.post_process_grounded_object_detection
+        sig_params = inspect.signature(post_fn).parameters
+        label_kwarg = "text_labels" if "text_labels" in sig_params else "classes"
+        post = post_fn(
             outputs,
-            classes=[classes],
             target_sizes=target,
             score_threshold=conf_threshold,
             nms_threshold=0.5,
+            **{label_kwarg: [classes]},
         )[0]
         boxes = post["boxes"].detach().cpu().numpy()
         scores = post["scores"].detach().cpu().numpy()
