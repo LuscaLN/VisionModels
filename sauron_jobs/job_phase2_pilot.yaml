@@ -4,6 +4,6 @@ gpus: 1
 vram: 20
 memory: 32g
 max_time: 60m
-ephemeral: true
+ephemeral: false   # aprovado pelo Gestor (job normal, 89/268 GB cota, sem preempção diurna)
 workspace: VisionModels
 script: wrap_phase2_pilot.sh   # caminho relativo à pasta do yaml (sauron_jobs/)

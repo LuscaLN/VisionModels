@@ -16,9 +16,10 @@ set +a
 . .venv/bin/activate
 mkdir -p results/phase2_pilot
 
-echo "## fetch_datasets (idempotente, ~1.2 GB)"
-rm -f data/coco/*.part data/lvis/*.part
-python -u scripts/fetch_datasets.py --root data
+if [ ! -f data/lvis/lvis_v1_minival_val2017.json ] || [ ! -d data/coco/val2017 ]; then
+  echo "ERRO: datasets LVIS minival / COCO val2017 ausentes em data/. Baixe no no de login antes do submit." >&2
+  exit 1
+fi
 
 DATASET="lvis_minival_federated"
 OUT="results/phase2_pilot"
