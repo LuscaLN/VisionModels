@@ -45,9 +45,13 @@ class Owlv2Model(BaseOVModel):
         with forward_context(torch, self.device, self._dtype):
             outputs = self.model(**inputs)
         target = torch.tensor([[img.height, img.width]], device=self.device)
-        post = self.processor.post_process_object_detection(
-            outputs, target_sizes=target, threshold=conf_threshold
-        )[0]
+        # transformers >=4.50 renomeou o post-process do Owlv2Processor para
+        # post_process_grounded_object_detection; versões antigas só tinham
+        # post_process_object_detection.
+        post_fn = getattr(
+            self.processor, "post_process_grounded_object_detection", None
+        ) or self.processor.post_process_object_detection
+        post = post_fn(outputs, threshold=conf_threshold, target_sizes=target)[0]
         boxes = to_numpy(post["boxes"])          # xyxy absolutos (bf16 -> fp32)
         scores = to_numpy(post["scores"])
         labels = to_numpy(post["labels"])        # índice do prompt

@@ -50,12 +50,12 @@ class OmDetTurboModel(BaseOVModel):
         post_fn = self.processor.post_process_grounded_object_detection
         sig_params = inspect.signature(post_fn).parameters
         label_kwarg = "text_labels" if "text_labels" in sig_params else "classes"
+        threshold_kwarg = "threshold" if "threshold" in sig_params else "score_threshold"
         post = post_fn(
             outputs,
             target_sizes=target,
-            score_threshold=conf_threshold,
             nms_threshold=0.5,
-            **{label_kwarg: [classes]},
+            **{label_kwarg: [classes], threshold_kwarg: conf_threshold},
         )[0]
         boxes = to_numpy(post["boxes"])
         scores = to_numpy(post["scores"])
