@@ -1,0 +1,41 @@
+# --- Segredos e artefatos da ponte (NUNCA versionar) ---
+.env
+handoff/log_conversa.md
+handoff/usage_ledger.jsonl
+handoff/.telegram_offset
+handoff/.telegram_wait.pid
+handoff/last_claude_response.json
+antigravity-claude-telegram-bridge/
+/sauron/
+/handoff/
+/referencias/
+
+# --- Ambientes e caches ---
+.venv/
+venv/
+constraints.txt
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# --- Dados, pesos e resultados (grandes; ficam fora do Git / em HF privado) ---
+# Ancorados à raiz: NÃO ignorar o pacote-fonte src/visionmodels/data/.
+/data/
+/datasets/
+/results/
+/runs/
+/outputs/
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.engine
+
+# --- Caches de predição / máscaras comprimidas ---
+*.zst
+*.parquet
+cache_preds/

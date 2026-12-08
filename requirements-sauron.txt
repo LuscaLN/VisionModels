@@ -1,0 +1,69 @@
+# ==========================================================================
+# requirements-sauron.txt — dependências do .venv no Sauron (B200 Blackwell sm_100)
+#
+# REGRA CRÍTICA (Diretriz Sauron §13.2):
+#   - torch / torchvision / torchaudio / triton JÁ VÊM da imagem
+#     pytorch/pytorch:2.13.0-cuda13.0-cudnn9-devel (compilados p/ Blackwell).
+#   - NÃO listar esses 4 aqui. run_venv.sh gera constraints.txt travando as
+#     versões instaladas e instala SEMPRE com:  pip install -c constraints.txt -r requirements-sauron.txt
+#   - .venv criado com PYTHONNOUSERSITE=1 e --without-pip --system-site-packages.
+#
+# Pacotes abaixo NÃO devem puxar outra build de torch. ultralytics declara torch
+# como dependência: o constraints.txt impede o override (pip respeita o pin).
+# ==========================================================================
+
+# --- Núcleo de modelos (PyTorch puro / transformers) ---
+transformers>=4.46
+huggingface_hub>=0.26
+safetensors
+timm
+einops
+accelerate
+addict
+yapf
+
+# --- Modelos tempo-real (YOLO-World / YOLOE) ---
+ultralytics>=8.3
+
+# --- Imagem / IO ---
+pillow
+opencv-python-headless
+scikit-image
+numpy<2.3
+scipy
+
+# --- Degradação (Trilha A isolada) ---
+# NOTA: imagecorruptions removido (quebra em Python 3.12 / exige libmagickwand,
+# ausente na imagem pytorch/pytorch). Kernels canônicos (defocus/motion/JPEG/
+# resolução/iluminação) serão implementados em NumPy/SciPy/OpenCV na Fase 1.
+
+# --- Qualidade de imagem (PSNR/SSIM/LPIPS/NIQE) ---
+lpips
+pyiqa
+
+# --- Métricas de detecção/segmentação ---
+pycocotools
+lvis
+# NOTA: boundary-iou (git+https://...) removido — a imagem pytorch/pytorch não
+# tem `git` (ver §12 das Diretrizes Sauron). Boundary-IoU será implementado em
+# NumPy/OpenCV puro (dilatação de contorno) na Fase 1, sem dependência de git.
+
+# --- Estatística / análise (recomputo sem GPU) ---
+scikit-learn
+pandas
+pyarrow
+zstandard
+
+# --- Visualização / relatórios ---
+matplotlib
+supervision
+tqdm
+pyyaml
+rich
+
+# --- Notas (NÃO instalar automaticamente; validar na Fase 0 por modelo) ---
+# APE: detectron2 + ops custom -> compilar no .venv com TORCH_CUDA_ARCH_LIST=10.0
+#      (instalar separadamente após confirmar build em sm_100; pode exigir fork).
+# MM-Grounding-DINO: preferir port em `transformers`; mmcv/mmdet só se necessário
+#      (compila em sm_100 — tratar como passo opcional isolado).
+# SAM 2 (p/ Grounded-SAM 2): `sam2` (pip) ou repo oficial; validar em Fase 0.

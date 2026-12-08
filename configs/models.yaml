@@ -1,0 +1,211 @@
+# ==========================================================================
+# Catálogo de Modelos — VisionModels (núcleo de 9, aprovado pelo Gestor v3)
+# Ver docs/PLANO_PESQUISA_A1.md §3.2 e docs/PREREGISTRATION.md §3.
+#
+# Campos:
+#   task           : ovod | ovis | ovod+ovis | pipeline
+#   output         : bbox | mask | bbox+mask
+#   framework      : transformers | ultralytics | detectron2 | custom
+#   prompt         : como o vocabulário aberto é consultado
+#   native_score   : true se há score de confiança contínuo nativo
+#   vram_gb_est    : VRAM de inferência estimada (batch 1, FP16)
+#   b200_sm100     : compat. Blackwell sm_100 / CUDA 13.0
+#   v100_sm70_32gb : compat. V100 32 GB sm_70 (FP16/FP32, sem BF16)
+#   weights_status : confirmed | verify_phase0  (resolvido no Gate 0)
+#
+# REGRA SAURON: pesos baixados via hf_hub_download para HF_HOME (NUNCA na pasta
+# do projeto nem na home). hf_id/source abaixo são candidatos a confirmar na Fase 0.
+# ==========================================================================
+
+defaults:
+  dtype: float16
+  conf_cache_threshold: 0.01   # score mínimo salvo no cache cru (re-limiarizável sem GPU)
+  topk_per_query: 100
+  device: cuda
+
+models:
+
+  sam3:
+    name: "SAM 3 (Segment Anything with Concepts)"
+    task: ovod+ovis
+    output: bbox+mask
+    framework: transformers        # confirmar wrapper exato na Fase 0
+    source_hf: "facebook/sam3"     # verify_phase0 (licença já obtida pelo Gestor)
+    prompt: "concept text (+ exemplar opcional)"
+    native_score: true
+    vram_gb_est: 18
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: verify_phase0
+    role: "Finalista do piloto; SOTA em segmentação por conceito"
+
+  owlv2_base:
+    name: "OWLv2 base (patch16 ensemble)"
+    task: ovod
+    output: bbox
+    framework: transformers
+    source_hf: "google/owlv2-base-patch16-ensemble"
+    prompt: "lista de queries de texto por imagem"
+    native_score: true
+    vram_gb_est: 7
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: confirmed
+    role: "Finalista do piloto; melhor calibração"
+
+  owlv2_large:
+    name: "OWLv2 large (patch14 ensemble)"
+    task: ovod
+    output: bbox
+    framework: transformers
+    source_hf: "google/owlv2-large-patch14-ensemble"
+    prompt: "lista de queries de texto por imagem"
+    native_score: true
+    vram_gb_est: 10
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: confirmed
+    role: "Variante grande do OWLv2 (teto de acurácia ViT)"
+
+  grounding_dino_base:
+    name: "Grounding DINO base"
+    task: ovod
+    output: bbox
+    framework: transformers        # PyTorch puro: evita compilar ms_deform_attn em sm_100
+    source_hf: "IDEA-Research/grounding-dino-base"
+    prompt: "caption com conceitos separados por ' . '"
+    native_score: true
+    vram_gb_est: 8
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: confirmed
+    role: "Detector de producao; alvo da anomalia G4 (JPEG)"
+
+  mm_grounding_dino:
+    name: "MM-Grounding-DINO"
+    task: ovod
+    output: bbox
+    framework: transformers        # preferir port HF; mmdet/mmcv so se necessario (compila em sm_100)
+    source_hf: "openmmlab/mm_grounding_dino_large_all"  # verify_phase0 (id/port exato)
+    prompt: "caption com conceitos separados por ' . '"
+    native_score: true
+    vram_gb_est: 8
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: verify_phase0
+    role: "Reproducao forte/limpa do G-DINO (controle da anomalia)"
+
+  omdet_turbo:
+    name: "OmDet-Turbo (swin-tiny)"
+    task: ovod
+    output: bbox
+    framework: transformers
+    source_hf: "omlab/omdet-turbo-swin-tiny-hf"
+    prompt: "lista de labels de texto por imagem"
+    native_score: true
+    vram_gb_est: 5
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: confirmed
+    role: "Transformer tempo-real com pesos abertos (subst. G-DINO 1.5 Edge API-only)"
+
+  yolo_world_l:
+    name: "YOLO-World L (v2)"
+    task: ovod
+    output: bbox
+    framework: ultralytics
+    source: "yolov8l-worldv2.pt"
+    prompt: "vocabulario pre-codificado (set_classes)"
+    native_score: true
+    vram_gb_est: 6
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: confirmed
+    role: "Baseline real-time CNN; eixo latencia fria vs. quente"
+
+  yolo_world_s:
+    name: "YOLO-World S (v2)"
+    task: ovod
+    output: bbox
+    framework: ultralytics
+    source: "yolov8s-worldv2.pt"
+    prompt: "vocabulario pre-codificado (set_classes)"
+    native_score: true
+    vram_gb_est: 4
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: confirmed
+    role: "Variante pequena (envelope edge)"
+
+  yoloe_l:
+    name: "YOLOE L (seg)"
+    task: ovod+ovis
+    output: bbox+mask
+    framework: ultralytics
+    source: "yoloe-11l-seg.pt"       # verify_phase0 (tag/nome exato do release)
+    prompt: "text/visual/prompt-free"
+    native_score: true
+    vram_gb_est: 7
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: verify_phase0
+    role: "Real-time COM mascara; candidato edge"
+
+  yoloe_s:
+    name: "YOLOE S (seg)"
+    task: ovod+ovis
+    output: bbox+mask
+    framework: ultralytics
+    source: "yoloe-11s-seg.pt"       # verify_phase0
+    prompt: "text/visual/prompt-free"
+    native_score: true
+    vram_gb_est: 4
+    b200_sm100: true
+    v100_sm70_32gb: true
+    weights_status: verify_phase0
+    role: "Variante pequena com mascara"
+
+  ape:
+    name: "APE (Aligning and Prompting Everything)"
+    task: ovod+ovis
+    output: bbox+mask
+    framework: detectron2           # ops custom: compilar com TORCH_CUDA_ARCH_LIST=10.0
+    source_hf: "shenyunhang/APE"     # verify_phase0 (checkpoint/variante)
+    prompt: "vocabulario de texto (open-set)"
+    native_score: true
+    vram_gb_est: 20
+    b200_sm100: true
+    v100_sm70_32gb: partial          # ViT grande + ops; validar em 32 GB na Fase 0
+    weights_status: verify_phase0
+    role: "Forte em LVIS + segmentacao nativa"
+
+  grounded_sam2:
+    name: "Grounded-SAM 2 (MM-G-DINO + SAM 2)"
+    task: pipeline
+    output: bbox->mask
+    framework: custom                # pipeline: detector gera caixas -> SAM 2 gera mascaras
+    components:
+      detector: mm_grounding_dino
+      segmenter_hf: "facebook/sam2-hiera-large"
+    prompt: "caption de texto -> caixas -> prompt de caixa p/ SAM 2"
+    native_score: true               # score vem do detector
+    vram_gb_est: 16
+    b200_sm100: true
+    v100_sm70_32gb: partial
+    weights_status: verify_phase0
+    role: "Baseline de pipeline de-facto para segmentacao aberta"
+
+# --- Reserva (ampliacao exige aprovacao 🔴 do Gestor apos 1a leva) ---
+reserve:
+  glee:
+    name: "GLEE (General Object Foundation Model)"
+    task: ovod+ovis
+    output: bbox+mask
+    native_score: true
+    note: "candidato de reserva"
+  florence2_large:
+    name: "Florence-2 large"
+    task: ovod+ovis
+    output: bbox+mask
+    native_score: false   # tokens autorregressivos; score via log-prob (proxy, distorce D-ECE)
+    note: "contraste VLM generativo opcional; protocolo explicito de log-prob"

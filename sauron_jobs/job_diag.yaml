@@ -1,0 +1,9 @@
+name: vm-phase0-diag
+image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-devel
+gpus: 1
+vram: 20            # classe 89 GB (B200 MIG 3g.90gb); gasta 89 da cota SE nao fosse ephemeral
+memory: 16g
+max_time: 15m
+ephemeral: true    # roda em GPU ociosa, custo 0 na cota (Diretriz §12)
+workspace: VisionModels
+script: wrap_diag.sh   # caminho relativo à pasta do yaml (sauron_jobs/)

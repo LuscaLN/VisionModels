@@ -1,0 +1,9 @@
+name: vm-phase2-pilot
+image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-devel
+gpus: 1
+vram: 20
+memory: 32g
+max_time: 60m
+ephemeral: true
+workspace: VisionModels
+script: wrap_phase2_pilot.sh   # caminho relativo à pasta do yaml (sauron_jobs/)

@@ -1,0 +1,131 @@
+# ==========================================================================
+# Configuração do Benchmark — VisionModels
+# Ver docs/PLANO_PESQUISA_A1.md §4-§7 e docs/PREREGISTRATION.md §4-§6.
+# Imagens degradadas NÃO são cacheadas: geradas on-the-fly por (seed, receita).
+# ==========================================================================
+
+seeds:
+  master: 20261207          # seed-mestre do estudo (data de aprovação do Gestor)
+  # seed efetiva por amostra = hash determinístico(master, image_id, axis, severity_or_tier)
+  derivation: "blake2b(master | image_id | axis | severity)->uint32"
+
+disk_policy:
+  workspace_peak_gb_max: 100          # teto INVIOLÁVEL em ~/workspace/VisionModels (NFS 89% cheio)
+  cache_predictions: true             # caixas/scores (conf>=0.01, top-100) -> parquet + zstd
+  cache_degraded_images: false        # NUNCA cachear pixels degradados
+  mask_eval: streaming                # mask-AP/Boundary-AP calculados por shard, não acumulados
+  compression: zstd
+  export_after_each_model: true       # HF privado + máquina local, depois limpar workspace
+
+datasets:
+  lvis_minival:
+    name: "LVIS v1 minival (protocolo federado)"
+    n_images: 5000                    # 🔴 pode cair p/ 2k estratificado (decisão pós-smoke)
+    protocol: federated               # consulta por imagem = categorias positivas U K negativas
+    k_negatives: 12                   # K negativas amostradas por imagem (faixa 10-15)
+    ann: "lvis_v1_minival"            # via lvis-api
+    tasks: [bbox, mask]
+    strata: [occlusion, size, query_type, category_freq]
+  coco_val2017:
+    name: "COCO val2017"
+    n_images: 5000
+    n_images_perconcept_subset: 2000  # subset estratificado p/ modelos per-concept (SAM 3/APE)
+    ann: "instances_val2017"
+    tasks: [bbox, mask]
+  occluded_coco:
+    name: "Occluded COCO (Tri-Layer, BMVC'22)"
+    n_objects: 5550
+    iou_eval: 0.75
+    tasks: [bbox, mask]
+  separated_coco:
+    name: "Separated COCO (Tri-Layer, BMVC'22)"
+    n_objects: 3144
+    tasks: [bbox, mask]
+  coco_o:
+    name: "COCO-O (ICCV'23) — shift natural"
+    status: optional_gated            # 🔴 só após 1ª leva de resultados
+    tasks: [bbox]
+
+# --------------------------------------------------------------------------
+# TRILHA A — degradações isoladas calibradas (estilo COCO-C), 5 severidades
+# Preservam a grade espacial das anotações (exceto oclusão sintética: ver GT).
+# --------------------------------------------------------------------------
+track_a:
+  severities: [1, 2, 3, 4, 5]
+  axes:
+
+    occlusion:
+      mode: [real, synthetic]
+      real_source: [occluded_coco, separated_coco]
+      synthetic: "cut-paste object-aware (oclusor = instância de outra imagem)"
+      tiers_visible_ratio:            # razão área visível / amodal
+        light: ">0.75"
+        moderate: "0.50-0.75"
+        severe: "<0.50"
+      gt_rule:
+        detection: "caixa AMODAL (objeto inteiro)"
+        segmentation: "máscara VISÍVEL  M_vis = M_orig \\ M_oclusor"
+
+    illumination_lowlight:
+      model: "RGB linear (inversa do gamma) -> atenuação -> ruído sensor -> gamma"
+      exposure_alpha: [0.50, 0.30, 0.15, 0.08, 0.04]
+      sensor_noise: "Poisson-Gaussiano (shot+read) calibrado (ref. SID/ELD)"
+
+    illumination_overexposure:
+      model: "ganho + clipping de saturação + contraste extremo"
+      gain: [1.5, 2.0, 3.0, 4.5, 6.0]
+
+    resolution:
+      method: "down (bicúbico) -> up (bicúbico) à resolução nativa"
+      downscale_factor: [2, 3, 4, 6, 8]
+      ablation_native: true           # ablação em resolução nativa (GT reescalado) p/ ViT vs CNN
+
+    defocus_blur:
+      kernel: disk                    # ImageNet-C defocus
+      source: imagecorruptions
+      optional_physical: "3DCC depth-aware (se viável)"
+
+    motion_blur:
+      kernel: linear_directional      # ImageNet-C motion
+      source: imagecorruptions
+      optional_physical: "3DCC camera-trajectory (se viável)"
+
+    jpeg:
+      role: control                   # continuidade c/ piloto + dissecar anomalia G4
+      quality: [70, 50, 35, 25, 15]
+
+# --------------------------------------------------------------------------
+# TRILHA B — degradação composta realista; tiers por FAIXAS FIXAS de parâmetros
+# (SEM rejection sampling em LPIPS). IQA medida a posteriori como covariável.
+# --------------------------------------------------------------------------
+track_b:
+  tiers: [light, moderate, severe]
+  families:
+    real_esrgan_2nd_order:
+      pipeline: "2x (blur -> resize -> ruído -> JPEG) + filtro sinc"
+      params_by_tier:
+        light:    {blur_sigma: [0.2, 1.0], resize: [0.85, 1.0], noise_sigma: [1, 8],  jpeg_q: [70, 95], sinc_prob: 0.1}
+        moderate: {blur_sigma: [1.0, 2.0], resize: [0.5, 0.85], noise_sigma: [8, 20], jpeg_q: [40, 70], sinc_prob: 0.5}
+        severe:   {blur_sigma: [2.0, 3.5], resize: [0.25, 0.5], noise_sigma: [20, 40],jpeg_q: [15, 40], sinc_prob: 0.8}
+    bsrgan_shuffle:
+      pipeline: "ordem aleatória (shuffle) de blur/down/ruído/JPEG"
+      params_by_tier:
+        light:    {blur_sigma: [0.2, 1.0], scale: [1, 2], noise_level: [1, 8],  jpeg_q: [70, 95]}
+        moderate: {blur_sigma: [1.0, 2.4], scale: [2, 3], noise_level: [8, 22], jpeg_q: [40, 70]}
+        severe:   {blur_sigma: [2.4, 4.0], scale: [3, 4], noise_level: [22, 50],jpeg_q: [15, 40]}
+  apply_grid: native                  # degrada e volta à resolução nativa (GT válido)
+
+# --------------------------------------------------------------------------
+# Qualidade de imagem (ponte A<->B): covariáveis por imagem degradada
+# --------------------------------------------------------------------------
+image_quality_metrics:
+  full_reference: [psnr, ssim, lpips]
+  no_reference: [niqe]
+  usage: "curvas qualidade x desempenho + correlação IQA->ΔAP (RQ4)"
+
+# --------------------------------------------------------------------------
+# Resumo da matriz (orçamento): 1 limpo + 6 eixos x 5 sev (30) + 2 famílias x 3 tiers (6) = 37
+# --------------------------------------------------------------------------
+matrix:
+  conditions_per_image: 37
+  resume_key: [model, dataset, axis, severity_or_tier, shard]
