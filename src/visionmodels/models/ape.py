@@ -28,6 +28,20 @@ from .base import BaseOVModel, Prediction, mask_to_rle, to_numpy
 APE_DEFAULT_CKPT = "configs/LVISCOCOCOCOSTUFF_O365_OID_VGR_SA1B_REFCOCO_GQA_PhraseCut_Flickr30k/ape_deta/ape_deta_vitl_eva02_clip_vlf_lsj1024_cp_16x4_1080k_mdl_20230829_162438/model_final.pth"
 
 
+#: Config (LazyConfig) do APE-L_D no GitHub (não existe no repo HF), relativa a APE_SRC.
+APE_DEFAULT_CONFIG = (
+    "configs/LVISCOCOCOCOSTUFF_O365_OID_VGR_SA1B_REFCOCO_GQA_PhraseCut_Flickr30k/ape_deta/"
+    "ape_deta_vitl_eva02_clip_vlf_lsj1024_cp_16x4_1080k.py"
+)
+
+
+def default_config_path() -> str:
+    """Config do APE-L_D dentro de APE_SRC (default: $HF_HOME/ape_src/APE-main, fora do projeto)."""
+    hf_home = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
+    src = os.environ.get("APE_SRC") or os.path.join(hf_home, "ape_src", "APE-main")
+    return os.path.join(src, APE_DEFAULT_CONFIG)
+
+
 class ApeUnavailableError(RuntimeError):
     """APE não pode ser carregado neste ambiente (dependência/compilação ausente)."""
 
@@ -62,7 +76,7 @@ class ApeModel(BaseOVModel):
     def __init__(self, source: Optional[str] = None, device: str = "cuda", dtype: str = "float16",
                  config_path: Optional[str] = None, checkpoint: Optional[str] = None):
         super().__init__(source=source, device=device, dtype=dtype)
-        self.config_path = config_path or os.environ.get("APE_CONFIG")
+        self.config_path = config_path or os.environ.get("APE_CONFIG") or default_config_path()
         self.checkpoint = checkpoint or os.environ.get("APE_CHECKPOINT") or APE_DEFAULT_CKPT
 
     def _resolve_checkpoint(self) -> str:
@@ -89,6 +103,10 @@ class ApeModel(BaseOVModel):
             from detectron2.config import LazyConfig, instantiate
 
             cfg = LazyConfig.load(self.config_path)
+            # como o demo_lazy.py do APE: sem cache_dir local do text encoder e sem fed-loss
+            cfg.model.model_language.cache_dir = ""
+            cfg.model.model_vision.criterion[0].use_fed_loss = False
+            cfg.model.model_vision.select_box_nums_for_evaluation = 300
             model = instantiate(cfg.model)
             DetectionCheckpointer(model).load(self._resolve_checkpoint())
             self.model = model.to(self.device).eval()

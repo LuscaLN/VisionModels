@@ -1,0 +1,9 @@
+name: vm-smoke-ape
+image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-devel
+gpus: 1
+vram: 20
+memory: 32g
+max_time: 20m
+ephemeral: true
+workspace: VisionModels
+script: wrap_smoke_ape.sh   # relativo a pasta do yaml (sauron_jobs/)

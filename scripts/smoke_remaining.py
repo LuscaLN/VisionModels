@@ -129,9 +129,12 @@ def smoke_one(key: str, img: np.ndarray, torch, device: str, conf: float) -> dic
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
+    ap.add_argument("--only", nargs="+", default=None, help="restringe a estas chaves (sobrepõe --models)")
     ap.add_argument("--out", default="results/phase2_remaining/smoke_remaining.json")
     ap.add_argument("--conf", type=float, default=0.05)
     args = ap.parse_args()
+    if args.only:
+        args.models = args.only
 
     import torch
 
