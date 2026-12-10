@@ -28,6 +28,8 @@ fi
 
 # deps de config (best-effort; torch travado por constraints.txt)
 python -m pip install --no-input -c constraints.txt timm einops pycocotools open_clip_torch ftfy regex scipy shapely lvis 2>&1 | tail -3 || true
+python -c "import fairscale, open_clip, ftfy, nltk, sentencepiece, shapely" 2>/dev/null || \
+  python -m pip install --no-input -c constraints.txt fairscale open-clip-torch ftfy regex nltk sentencepiece shapely
 python -c "import panopticapi" 2>/dev/null || python -m pip install --no-input --no-deps -c constraints.txt https://github.com/cocodataset/panopticapi/archive/refs/heads/master.tar.gz 2>&1 | tail -3 || true
 python -c "import wandb" 2>/dev/null || python -m pip install --no-input -c constraints.txt wandb 2>&1 | tail -3 || true
 export WANDB_MODE=disabled
