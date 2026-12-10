@@ -54,7 +54,7 @@ if [ "$DET_OK" = SIM ]; then
   log "## APE (tarball HTTP + patch PyTorch 2.13, --no-build-isolation --no-deps)"
   APE_DIR=/tmp/ape_build
   rm -rf "$APE_DIR"; mkdir -p "$APE_DIR"
-  if curl -fsSL https://github.com/shenyunhang/APE/archive/refs/heads/main.tar.gz | tar -xz -C "$APE_DIR"; then
+  if python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/shenyunhang/APE/archive/refs/heads/main.tar.gz', '/tmp/ape_build/ape.tar.gz')" && tar -xzf /tmp/ape_build/ape.tar.gz -C "$APE_DIR"; then
     SRC="$APE_DIR/APE-main"
     CSRC="$SRC/ape/layers/csrc/MsDeformAttn"
     # PyTorch 2.13: Tensor::type() removido. Primeiro .type().is_cuda() -> .is_cuda(),
