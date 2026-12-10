@@ -67,3 +67,4 @@ rich
 # MM-Grounding-DINO: preferir port em `transformers`; mmcv/mmdet só se necessário
 #      (compila em sm_100 — tratar como passo opcional isolado).
 # SAM 2 (p/ Grounded-SAM 2): `sam2` (pip) ou repo oficial; validar em Fase 0.
+clip @ https://github.com/ultralytics/CLIP/archive/refs/heads/main.tar.gz

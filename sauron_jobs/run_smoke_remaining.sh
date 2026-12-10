@@ -22,6 +22,9 @@ mkdir -p "$YOLO_CONFIG_DIR"
 . .venv/bin/activate
 mkdir -p results/phase2_remaining
 
+# CLIP (ultralytics) via tarball HTTP, sem git (YOLO-World/YOLOE precisam)
+python -c "import clip" 2>/dev/null || python -m pip install --no-input -c constraints.txt https://github.com/ultralytics/CLIP/archive/refs/heads/main.tar.gz
+
 python -u scripts/smoke_remaining.py \
   --out results/phase2_remaining/smoke_remaining.json
 
