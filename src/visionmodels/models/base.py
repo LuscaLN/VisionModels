@@ -62,6 +62,18 @@ def to_numpy(x):
     return np.asarray(x)
 
 
+def mask_to_rle(mask) -> dict:
+    """Máscara bool/uint8 HxW -> RLE COCO com `counts` str (JSON-serializável)."""
+    from pycocotools import mask as mask_utils
+
+    m = np.asfortranarray(np.asarray(mask).astype(np.uint8))
+    rle = mask_utils.encode(m)
+    if isinstance(rle.get("counts"), bytes):
+        rle["counts"] = rle["counts"].decode("ascii")
+    rle["size"] = [int(v) for v in rle["size"]]
+    return rle
+
+
 def xywh_to_xyxy(box: Sequence[float]) -> np.ndarray:
     x, y, w, h = box
     return np.array([x, y, x + w, y + h], dtype=np.float32)

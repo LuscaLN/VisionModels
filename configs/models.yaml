@@ -85,8 +85,9 @@ models:
     name: "MM-Grounding-DINO"
     task: ovod
     output: bbox
-    framework: transformers        # preferir port HF; mmdet/mmcv so se necessario (compila em sm_100)
-    source_hf: "openmmlab/mm_grounding_dino_large_all"  # verify_phase0 (id/port exato)
+    framework: transformers        # port HF nativo (MMGroundingDinoForObjectDetection): zero mmcv em sm_100
+    source_hf: "openmmlab-community/mm_grounding_dino_large_all"  # alt: ..._base_all
+    wrapper: "visionmodels.models.mm_grounding_dino.MMGroundingDinoModel"
     prompt: "caption com conceitos separados por ' . '"
     native_score: true
     vram_gb_est: 8
@@ -171,6 +172,7 @@ models:
     output: bbox+mask
     framework: detectron2           # ops custom: compilar com TORCH_CUDA_ARCH_LIST=10.0
     source_hf: "shenyunhang/APE"     # verify_phase0 (checkpoint/variante)
+    wrapper: "visionmodels.models.ape.ApeModel"   # defensivo: erro diagnostico se detectron2/APE ausentes
     prompt: "vocabulario de texto (open-set)"
     native_score: true
     vram_gb_est: 20
@@ -182,11 +184,12 @@ models:
   grounded_sam2:
     name: "Grounded-SAM 2 (MM-G-DINO + SAM 2)"
     task: pipeline
-    output: bbox->mask
-    framework: custom                # pipeline: detector gera caixas -> SAM 2 gera mascaras
+    output: bbox+mask                # caixa nativa do detector + mascara SAM 2 (box_pred vs box_from_mask)
+    framework: transformers          # pipeline: detector gera caixas -> SAM 2 (HF nativo) gera mascaras
+    wrapper: "visionmodels.models.grounded_sam2.GroundedSam2Model"
     components:
-      detector: mm_grounding_dino
-      segmenter_hf: "facebook/sam2-hiera-large"
+      detector: mm_grounding_dino      # fallback: grounding_dino_base
+      segmenter_hf: "facebook/sam2.1-hiera-large"
     prompt: "caption de texto -> caixas -> prompt de caixa p/ SAM 2"
     native_score: true               # score vem do detector
     vram_gb_est: 16

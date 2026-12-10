@@ -1,0 +1,9 @@
+name: vm-phase2-smoke-remaining
+image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-devel
+gpus: 1
+vram: 20
+memory: 32g
+max_time: 25m
+ephemeral: true
+workspace: VisionModels
+script: wrap_smoke_remaining.sh   # caminho relativo à pasta do yaml (sauron_jobs/)

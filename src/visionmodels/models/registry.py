@@ -24,6 +24,9 @@ _SPECS: Dict[str, Tuple[str, str, str]] = {
     "yolo_world_s": ("visionmodels.models.ultralytics_ov", "UltralyticsOVModel", "yolov8s-worldv2.pt"),
     "yoloe_l": ("visionmodels.models.ultralytics_ov", "UltralyticsOVModel", "yoloe-11l-seg.pt"),
     "yoloe_s": ("visionmodels.models.ultralytics_ov", "UltralyticsOVModel", "yoloe-11s-seg.pt"),
+    "mm_grounding_dino": ("visionmodels.models.mm_grounding_dino", "MMGroundingDinoModel", "openmmlab-community/mm_grounding_dino_large_all"),
+    "grounded_sam2": ("visionmodels.models.grounded_sam2", "GroundedSam2Model", "facebook/sam2.1-hiera-large"),
+    "ape": ("visionmodels.models.ape", "ApeModel", "shenyunhang/APE"),
 }
 
 

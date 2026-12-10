@@ -1,0 +1,130 @@
+"""APE (Aligning and Prompting Everything) — wrapper DEFENSIVO.
+
+APE não tem port no `transformers`: depende de `detectron2` + ops CUDA custom
+(deformable attention / MSDA) que precisam ser compiladas para sm_100
+(`TORCH_CUDA_ARCH_LIST=10.0`). Este wrapper:
+
+  - NÃO importa nada pesado na importação do módulo (registry continua leve);
+  - em `load()`, verifica `detectron2` + pacote `ape` e baixa o checkpoint para
+    HF_HOME via `hf_hub_download` (NUNCA no cwd);
+  - se qualquer dependência faltar, levanta `ApeUnavailableError` com um
+    diagnóstico claro (o que falta + como resolver) — o smoke registra
+    `status=failed` sem derrubar os demais modelos.
+
+Variáveis de ambiente opcionais:
+  APE_CONFIG      caminho do LazyConfig (.py) do APE (ex.: configs/LVISCOCOCOCOSTUFF_O365_OID_VGR_SA1B_REFCOCO_GQA_PhraseCut_Flickr30k/ape_deta/ape_deta_vitl_eva02_clip_vlf_lsj1024_cp_16x4_1080k.py)
+  APE_CHECKPOINT  nome do arquivo no repo HF (default abaixo) ou caminho local
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+from typing import List, Optional, Sequence
+
+import numpy as np
+
+from .base import BaseOVModel, Prediction, mask_to_rle, to_numpy
+
+APE_DEFAULT_CKPT = "configs/LVISCOCOCOCOSTUFF_O365_OID_VGR_SA1B_REFCOCO_GQA_PhraseCut_Flickr30k/ape_deta/ape_deta_vitl_eva02_clip_vlf_lsj1024_cp_16x4_1080k_mdl_20230829_162438/model_final.pth"
+
+
+class ApeUnavailableError(RuntimeError):
+    """APE não pode ser carregado neste ambiente (dependência/compilação ausente)."""
+
+
+def missing_dependencies() -> List[str]:
+    """Lista dependências ausentes SEM importá-las (find_spec é barato)."""
+    missing = []
+    for mod in ("detectron2", "ape"):
+        try:
+            if importlib.util.find_spec(mod) is None:
+                missing.append(mod)
+        except (ImportError, ValueError):
+            missing.append(mod)
+    return missing
+
+
+def diagnostic(missing: Sequence[str]) -> str:
+    return (
+        "APE indisponível: dependências ausentes "
+        f"{list(missing)}. APE exige detectron2 + ops CUDA custom compilados para a GPU "
+        "(B200 = sm_100: `TORCH_CUDA_ARCH_LIST=10.0 pip install --no-build-isolation "
+        "'git+https://github.com/facebookresearch/detectron2'` e "
+        "`pip install --no-build-isolation 'git+https://github.com/shenyunhang/APE'`), "
+        "além de APE_CONFIG apontando para o LazyConfig. Sem port transformers; "
+        "modelo marcado como pendente de build dedicado."
+    )
+
+
+class ApeModel(BaseOVModel):
+    produces_masks = True
+
+    def __init__(self, source: Optional[str] = None, device: str = "cuda", dtype: str = "float16",
+                 config_path: Optional[str] = None, checkpoint: Optional[str] = None):
+        super().__init__(source=source, device=device, dtype=dtype)
+        self.config_path = config_path or os.environ.get("APE_CONFIG")
+        self.checkpoint = checkpoint or os.environ.get("APE_CHECKPOINT") or APE_DEFAULT_CKPT
+
+    def _resolve_checkpoint(self) -> str:
+        if os.path.isabs(self.checkpoint) and os.path.exists(self.checkpoint):
+            return self.checkpoint
+        from huggingface_hub import hf_hub_download  # cache em HF_HOME
+
+        return hf_hub_download(repo_id=self.source, filename=self.checkpoint)
+
+    def load(self) -> None:
+        if self._loaded:
+            return
+        missing = missing_dependencies()
+        if missing:
+            raise ApeUnavailableError(diagnostic(missing))
+        if not self.config_path or not os.path.exists(self.config_path):
+            raise ApeUnavailableError(
+                f"APE: APE_CONFIG ausente/inexistente ({self.config_path!r}). "
+                "Aponte para o LazyConfig .py do checkpoint escolhido."
+            )
+        try:
+            import torch
+            from detectron2.checkpoint import DetectionCheckpointer
+            from detectron2.config import LazyConfig, instantiate
+
+            cfg = LazyConfig.load(self.config_path)
+            model = instantiate(cfg.model)
+            DetectionCheckpointer(model).load(self._resolve_checkpoint())
+            self.model = model.to(self.device).eval()
+            self._torch = torch
+        except ApeUnavailableError:
+            raise
+        except Exception as e:  # ops custom não compiladas p/ sm_100 etc.
+            raise ApeUnavailableError(f"APE: falha ao instanciar ({type(e).__name__}: {e})"[:600]) from e
+        self._loaded = True
+
+    def predict(
+        self,
+        image_rgb: np.ndarray,
+        prompts: Sequence[str],
+        conf_threshold: float = 0.01,
+    ) -> Prediction:
+        if not self._loaded:
+            self.load()
+        torch = self._torch
+        bgr = np.ascontiguousarray(np.asarray(image_rgb, dtype=np.uint8)[:, :, ::-1])
+        h, w = bgr.shape[:2]
+        inp = {
+            "image": torch.as_tensor(bgr.transpose(2, 0, 1).copy()),
+            "height": h,
+            "width": w,
+            "prompt": "text",
+            "text_prompt": ",".join(p.strip() for p in prompts),
+        }
+        with torch.inference_mode():
+            out = self.model([inp])[0]
+        inst = out["instances"].to("cpu")
+        scores = to_numpy(inst.scores)
+        keep = scores >= conf_threshold
+        boxes = to_numpy(inst.pred_boxes.tensor)[keep]
+        cats = to_numpy(inst.pred_classes)[keep]
+        rles = None
+        if inst.has("pred_masks"):
+            rles = [mask_to_rle(m) for m in to_numpy(inst.pred_masks)[keep]]
+        return Prediction(boxes, scores[keep], cats, masks_rle=rles)
