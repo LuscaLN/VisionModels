@@ -27,7 +27,10 @@ if [ ! -f "$APE_SRC/configs/LVISCOCOCOCOSTUFF_O365_OID_VGR_SA1B_REFCOCO_GQA_Phra
 fi
 
 # deps de config (best-effort; torch travado por constraints.txt)
-python -m pip install --no-input -c constraints.txt timm einops pycocotools open_clip_torch ftfy regex scipy shapely lvis panopticapi 2>&1 | tail -3 || true
+python -m pip install --no-input -c constraints.txt timm einops pycocotools open_clip_torch ftfy regex scipy shapely lvis 2>&1 | tail -3 || true
+python -c "import panopticapi" 2>/dev/null || python -m pip install --no-input --no-deps -c constraints.txt https://github.com/cocodataset/panopticapi/archive/refs/heads/master.tar.gz 2>&1 | tail -3 || true
+python -c "import wandb" 2>/dev/null || python -m pip install --no-input -c constraints.txt wandb 2>&1 | tail -3 || true
+export WANDB_MODE=disabled
 python -c "import detrex" 2>/dev/null || python -m pip install --no-input --no-build-isolation --no-deps -c constraints.txt https://github.com/IDEA-Research/detrex/archive/refs/heads/main.tar.gz 2>&1 | tail -3 || true
 
 python -u scripts/smoke_remaining.py --only ape --out results/phase2_remaining/smoke_ape.json
