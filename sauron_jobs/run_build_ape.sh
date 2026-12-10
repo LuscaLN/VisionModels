@@ -36,7 +36,10 @@ python -m pip install --no-input -c constraints.txt \
   || log "AVISO: falha ao instalar deps leves"
 
 log "## detectron2 (tarball HTTP, --no-build-isolation --no-deps)"
-if python -m pip install --no-input --no-build-isolation --no-deps -c constraints.txt \
+if python -c "import detectron2; from detectron2 import _C" 2>/dev/null; then
+  log "detectron2 ja instalado com _C: pulando reinstalacao"
+  DET_OK=SIM
+elif python -m pip install --no-input --no-build-isolation --no-deps -c constraints.txt \
      https://github.com/facebookresearch/detectron2/archive/refs/heads/main.tar.gz; then
   if python -c "import detectron2; from detectron2 import _C; print('detectron2', detectron2.__version__)"; then
     DET_OK=SIM
@@ -48,16 +51,28 @@ else
 fi
 
 if [ "$DET_OK" = SIM ]; then
-  log "## APE (tarball HTTP, --no-build-isolation --no-deps)"
-  if python -m pip install --no-input --no-build-isolation --no-deps -c constraints.txt \
-       https://github.com/shenyunhang/APE/archive/refs/heads/main.tar.gz; then
-    if python -c "import ape; print('ape ok')"; then
-      APE_OK=SIM
+  log "## APE (tarball HTTP + patch PyTorch 2.13, --no-build-isolation --no-deps)"
+  APE_DIR=/tmp/ape_build
+  rm -rf "$APE_DIR"; mkdir -p "$APE_DIR"
+  if curl -fsSL https://github.com/shenyunhang/APE/archive/refs/heads/main.tar.gz | tar -xz -C "$APE_DIR"; then
+    SRC="$APE_DIR/APE-main"
+    CSRC="$SRC/ape/layers/csrc/MsDeformAttn"
+    # PyTorch 2.13: Tensor::type() removido. Primeiro .type().is_cuda() -> .is_cuda(),
+    # depois o restante .type() (AT_DISPATCH_*, value.type()) -> .scalar_type().
+    find "$CSRC" -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' \) \
+      -exec sed -i -e 's/\.type()\.is_cuda()/.is_cuda()/g' -e 's/\.type()/.scalar_type()/g' {} +
+    log "patch aplicado; .type() restantes: $(grep -rE '\.type\(\)' "$CSRC" | wc -l)"
+    if python -m pip install --no-input --no-build-isolation --no-deps -c constraints.txt "$SRC"; then
+      if python -c "import detectron2; from detectron2 import _C; import ape; print('ape ok')"; then
+        APE_OK=SIM
+      else
+        APE_ERR="instalou mas import ape falhou"
+      fi
     else
-      APE_ERR="instalou mas import ape falhou"
+      APE_ERR="pip install falhou (ver log do job)"
     fi
   else
-    APE_ERR="pip install falhou (ver log do job)"
+    APE_ERR="download do tarball APE falhou"
   fi
 else
   APE_ERR="pulado: detectron2 nao compilou"
