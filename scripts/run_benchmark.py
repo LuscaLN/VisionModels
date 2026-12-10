@@ -127,9 +127,23 @@ def run_condition_shard(
     for i, s in enumerate(shard, 1):
         img = load_image_rgb(s.path)
         deg = apply_condition(img, cond, s.image_id)
-        pred = model.predict(deg, prompts, conf_threshold=cache_io.CACHE_CONF_THRESHOLD)
+        img_cat_ids = list(s.query_category_ids) if (
+            bundle.federated and (s.pos_category_ids or s.neg_category_ids)
+        ) else None
+        if img_cat_ids is not None:
+            # LVIS federado: apenas pos ∪ neg (~15 classes/img), não as 1203.
+            img_prompts = [bundle.id_to_name[c] for c in img_cat_ids]
+            pred = model.predict(deg, img_prompts, conf_threshold=cache_io.CACHE_CONF_THRESHOLD)
+            # índice local -> category_id real do dataset
+            local = np.asarray(pred.category_ids, np.int64)
+            pred.category_ids = np.asarray([img_cat_ids[i] for i in local], np.int64)
+        else:
+            pred = model.predict(deg, prompts, conf_threshold=cache_io.CACHE_CONF_THRESHOLD)
         pred.image_id = s.image_id
-        records.append(cache_io.prediction_to_record(pred, image_id=s.image_id, model=model.key))
+        rec = cache_io.prediction_to_record(pred, image_id=s.image_id, model=model.key)
+        if img_cat_ids is not None:
+            rec["cat_id_space"] = "dataset"
+        records.append(rec)
         if compute_iqa and cond != "clean" and deg.shape == img.shape:
             psnrs.append(psnr(img, deg))
             ssims.append(ssim(img, deg))
@@ -165,9 +179,13 @@ def _build_eval_images(bundle, prompts_cat_ids: List[int], cache_path: Path, sha
             dt_scores = np.asarray(rec["scores"], np.float32)
             # índice do prompt -> category_id do dataset
             idx = np.asarray(rec["category_ids"], int)
-            valid = (idx >= 0) & (idx < len(prompts_cat_ids))
+            if rec.get("cat_id_space") == "dataset":
+                valid = np.ones(len(idx), bool)      # já são category_ids do dataset
+                dt_cats = idx.astype(np.int64)
+            else:
+                valid = (idx >= 0) & (idx < len(prompts_cat_ids))
+                dt_cats = np.asarray([prompts_cat_ids[i] for i in idx[valid]], np.int64)
             dt_boxes, dt_scores = dt_boxes[valid], dt_scores[valid]
-            dt_cats = np.asarray([prompts_cat_ids[i] for i in idx[valid]], np.int64)
             dt_masks = None
             if rec.get("masks_rle") is not None and bundle.has_masks:
                 from pycocotools import mask as mu

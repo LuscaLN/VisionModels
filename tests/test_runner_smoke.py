@@ -204,3 +204,64 @@ def test_sharding_partitions_samples(tmp_path):
     allids = {s.image_id for s in s0 + s1 + s2}
     assert allids == {s.image_id for s in bundle.samples}     # partição completa
     assert len(s0) + len(s1) + len(s2) == len(bundle.samples)
+
+
+# ==========================================================================
+# 4. LVIS federado: prompts por imagem (pos ∪ neg), não o vocabulário inteiro
+# ==========================================================================
+class RecordingModel(DummyModel):
+    def __init__(self):
+        super().__init__()
+        self.seen_prompts = []
+
+    def predict(self, image_rgb, prompts, conf_threshold=0.01):
+        self.seen_prompts.append(list(prompts))
+        self.predict_calls += 1
+        # índice local 0 (acerta a classe positiva) e último índice local
+        return Prediction(
+            boxes_xyxy=np.array([[5, 5, 20, 20], [30, 30, 40, 40]], float),
+            scores=np.array([0.9, 0.5]),
+            category_ids=np.array([0, len(prompts) - 1]),
+        )
+
+
+def test_federated_passes_only_per_image_prompts(tmp_path):
+    from visionmodels.eval import cache_io
+
+    jp, imgs = _lvis_json(tmp_path, n_imgs=4)
+    bundle = load_dataset("lvis_minival_federated", json_path=jp, images_dir=imgs)
+    assert len(bundle.id_to_name) == 3
+    model = RecordingModel()
+    out = tmp_path / "out"
+    summary = run_benchmark.run_benchmark(
+        "dummy", bundle, ["clean"], out, model_factory=lambda k, d: model, device="cpu",
+    )
+    # só pos ∪ neg = {cat, common_thing}; nunca as 3 classes
+    assert len(model.seen_prompts) == 4
+    for p, s in zip(model.seen_prompts, bundle.samples):
+        assert len(p) == len(s.query_category_ids) == 2
+        assert p == ["cat", "common_thing"]
+
+    # cache em espaço do dataset (índice local 1 -> category_id 3)
+    cache = out / "dummy" / bundle.name / "clean" / "shard0of1.jsonl.zst"
+    recs = list(cache_io.read_jsonl_zst(cache))
+    assert len(recs) == 4
+    for r in recs:
+        assert r["cat_id_space"] == "dataset"
+        assert r["category_ids"] == [1, 3]
+
+    # métricas calculadas a partir do cache
+    c = summary["conditions"]["clean"]
+    assert c["bbox"]["mAP"] > 0
+    assert "lvis_federated" in c
+    assert "query_presence" in json.dumps(c)
+
+
+def test_non_federated_keeps_global_prompts(tmp_path):
+    jp, imgs = _coco_json(tmp_path, n_imgs=3)
+    bundle = load_dataset("coco_val2017", json_path=jp, images_dir=imgs)
+    model = RecordingModel()
+    run_benchmark.run_benchmark(
+        "dummy", bundle, ["clean"], tmp_path / "out", model_factory=lambda k, d: model, device="cpu",
+    )
+    assert all(p == ["person", "dog"] for p in model.seen_prompts)
