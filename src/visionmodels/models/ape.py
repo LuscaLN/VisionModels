@@ -97,6 +97,8 @@ class ApeModel(BaseOVModel):
                 f"APE: APE_CONFIG ausente/inexistente ({self.config_path!r}). "
                 "Aponte para o LazyConfig .py do checkpoint escolhido."
             )
+        _env_key = "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"
+        _env_prev = os.environ.get(_env_key)
         try:
             import torch
             from detectron2.checkpoint import DetectionCheckpointer
@@ -108,7 +110,17 @@ class ApeModel(BaseOVModel):
             cfg.model.model_vision.criterion[0].use_fed_loss = False
             cfg.model.model_vision.select_box_nums_for_evaluation = 300
             model = instantiate(cfg.model)
-            DetectionCheckpointer(model).load(self._resolve_checkpoint())
+            ckpt_path = self._resolve_checkpoint()
+            # Checkpoint oficial de 2023 (shenyunhang/APE) não é compatível com o
+            # weights_only=True padrão do PyTorch 2.13: escopado só a esta carga.
+            os.environ[_env_key] = "1"
+            try:
+                DetectionCheckpointer(model).load(ckpt_path)
+            finally:
+                if _env_prev is None:
+                    os.environ.pop(_env_key, None)
+                else:
+                    os.environ[_env_key] = _env_prev
             self.model = model.to(self.device).eval()
             self._torch = torch
         except ApeUnavailableError:
