@@ -122,7 +122,7 @@ def _encode_rle(m: np.ndarray) -> dict:
 
 
 def occlude_sample(image_rgb: np.ndarray, sample, tier: str):
-    """Oclusão sintética object-aware de TODAS as instâncias elegíveis da imagem.
+    r"""Oclusão sintética object-aware de TODAS as instâncias elegíveis da imagem.
 
     Cada instância com |M| >= OCCLUSION_MIN_AREA recebe um oclusor (cut-paste,
     `track_a.occlusion_synth`) que a deixa com a razão visível alvo do tier; os

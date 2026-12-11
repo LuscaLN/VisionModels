@@ -173,19 +173,95 @@ class UltralyticsOVModel(BaseOVModel):
             self.text_encoded_names += len(missing)
         return torch.stack([self._txt_cache[c] for c in classes], 0).unsqueeze(0)  # (1, N, D)
 
-    def _inject(self, classes: List[str], feats) -> None:
+    # ------------------------------------------------------------------
+    # Injeção do vocabulário no modelo original E na cópia do predictor
+    # ------------------------------------------------------------------
+    # ultralytics 8.4.230: na 1ª `Model.predict`, `BasePredictor.setup_model` faz
+    # `deepcopy(model)` e cria `AutoBackend(fuse=True)`; o nn.Module que roda de
+    # fato fica em `predictor.model.backend.model` (`PyTorchBackend.load_model`) e
+    # os nomes em `predictor.model.backend.names` (dict via `check_class_names`;
+    # `AutoBackend.__getattr__` delega para `backend`). O predictor é REUSADO
+    # enquanto os args de setup não mudam, então mexer só no modelo original
+    # deixava a cópia congelada com `txt_feats`/`pe`/`nc`/`names` da 1ª imagem
+    # (YOLO-World: `cls >= len(classes)` -> IndexError). `YOLOE.set_classes`
+    # resolvia isso zerando `self.predictor` a cada troca -> deepcopy + fuse +
+    # warmup por imagem (~0,7 s/img).
+    #
+    # `fuse=True` é seguro para atualização in-place: `BaseModel.fuse` chama
+    # `Detect.fuse()` SEM argumentos, que em `YOLOEDetect.fuse(None)` só remove o
+    # ramo `one2one_*` não usado — NÃO funde o texto em `cv3`, não troca `reprta`
+    # e não seta `is_fused`. `YOLOEModel.predict` lê `self.pe` a cada forward
+    # (`get_cls_pe(None, None)`), `YOLOEDetect.forward_head` recalcula `nc` a
+    # partir de `pe`, e `WorldModel.predict` lê `self.txt_feats` +
+    # `WorldDetect.nc` a cada forward. Basta trocar esses atributos (no device/
+    # dtype dos parâmetros da cópia, que pode estar em CUDA/FP16) e os `names`.
+
+    @staticmethod
+    def _names_dict(names: List[str]) -> Dict[int, str]:
+        try:
+            from ultralytics.nn.autobackend import check_class_names
+
+            return check_class_names(list(names))
+        except Exception:  # sem ultralytics (testes) / versões antigas
+            return {i: str(n) for i, n in enumerate(names)}
+
+    def _predictor_net(self):
+        """(AutoBackend, backend, nn.Module) congelados no predictor atual, ou None."""
+        pred = getattr(self.model, "predictor", None)
+        if not pred:
+            return None
+        ab = getattr(pred, "model", None)
+        if ab is None:
+            return None
+        ab = getattr(ab, "_orig_mod", ab)  # torch.compile (args.compile)
+        backend = ab.__dict__.get("backend", None) if hasattr(ab, "__dict__") else None
+        if backend is None:
+            backend = getattr(ab, "backend", None)
+        net = getattr(backend, "model", None) if backend is not None else getattr(ab, "model", None)
+        net = getattr(net, "module", net)  # DataParallel/DDP
+        if net is None or net is self._inner():
+            return None
+        return ab, backend, net
+
+    def _sync_predictor(self, classes: List[str], feats, names: List[str]) -> None:
+        found = self._predictor_net()
+        if found is None:
+            return
+        ab, backend, net = found
+        try:
+            p = next(net.parameters())
+            feats = feats.to(device=p.device, dtype=p.dtype)
+        except (StopIteration, AttributeError, TypeError):
+            pass
         if self.is_yoloe:
-            # YOLOE.set_classes(names, embeddings) NÃO re-codifica quando recebe embeddings
-            self.model.set_classes(classes, feats)
+            net.pe = feats
+        else:
+            net.txt_feats = feats
+        net.model[-1].nc = len(classes)
+        nd = self._names_dict(names)
+        net.names = nd
+        if backend is not None:
+            backend.names = nd
+        ab.names = nd  # sobrepõe qualquer `names` gravado direto no AutoBackend
+
+    def _inject(self, classes: List[str], feats) -> None:
+        inner = self._inner()
+        if self.is_yoloe:
+            # nn.Module `YOLOEModel.set_classes(names, emb)`: valida e grava pe/nc/names
+            # SEM zerar o predictor (o wrapper `YOLOE.set_classes` faria predictor=None).
+            assert " " not in classes
+            if hasattr(inner, "set_classes"):
+                inner.set_classes(classes, feats)
+            else:  # pragma: no cover - fallback
+                self.model.set_classes(classes, feats)
+            self._sync_predictor(classes, feats, list(classes))
             return
         # Equivalente a YOLOWorld.set_classes -> WorldModel.set_classes, sem o encoder
-        inner = self._inner()
         inner.txt_feats = feats
         inner.model[-1].nc = len(classes)
         names = [c for c in classes if c != " "]
         inner.names = names
-        if getattr(self.model, "predictor", None):
-            self.model.predictor.model.names = names
+        self._sync_predictor(classes, feats, names)
 
     def encode_text(self, prompts: Sequence[str], force_reencode: bool = False):
         """Prepara o vocabulário. Classes já vistas vêm do cache (sem text encoder).
