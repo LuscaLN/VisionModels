@@ -17,6 +17,7 @@ Variáveis de ambiente opcionais:
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 from typing import List, Optional, Sequence
@@ -68,6 +69,22 @@ def diagnostic(missing: Sequence[str]) -> str:
         "além de APE_CONFIG apontando para o LazyConfig. Sem port transformers; "
         "modelo marcado como pendente de build dedicado."
     )
+
+
+def ape_forward_context(torch, device: str):
+    """`inference_mode()` + `autocast("cuda", float16)` em CUDA.
+
+    O APE (config LazyConfig `train.amp.precision="float16"`) mistura tensores Half
+    (backbone/EVA02-CLIP) e Float (texto/queries) dentro do forward; sem autocast o
+    `layer_norm` recebe dtypes diferentes ("expected scalar type Half but found
+    Float"). Sob autocast `layer_norm` roda em fp32 e aceita entradas mistas.
+    FP16 (e não BF16) porque é a precisão nativa do checkpoint APE-L_D.
+    """
+    ctx = contextlib.ExitStack()
+    ctx.enter_context(torch.inference_mode())
+    if str(device).startswith("cuda"):
+        ctx.enter_context(torch.amp.autocast("cuda", dtype=torch.float16))
+    return ctx
 
 
 class ApeModel(BaseOVModel):
@@ -147,7 +164,7 @@ class ApeModel(BaseOVModel):
             "prompt": "text",
             "text_prompt": ",".join(p.strip() for p in prompts),
         }
-        with torch.inference_mode():
+        with ape_forward_context(torch, self.device):
             out = self.model([inp])[0]
         inst = out["instances"].to("cpu")
         scores = to_numpy(inst.scores)
