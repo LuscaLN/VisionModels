@@ -1,17 +1,17 @@
 # Pré-registro Científico — VisionModels (v2)
 
-> ## 🔴 Status: `v2 — READY TO FREEZE` — aguarda OK do Gestor para congelar antes do 1º job da Fase 3
+> ## ✅ Status: `v2 — FROZEN ✅ (aprovado pelo Gestor em 2026-12-10)`
 >
 > | Item | Valor |
 > |---|---|
 > | Versão | **v2** (2026-12-10) — substitui o `v1 — DRAFT` |
-> | Commit de referência do código | `HEAD` de `main` que contém este arquivo (kit Fase 3 + loader Tri-Layer `.pkl`) |
+> | Commit de referência do código | `HEAD` de `main` que contém este arquivo com status `FROZEN` (fix negativas LVIS oficiais, ganchos `occlusion:*`/`resolution_native:*`, kit Fase 3 regerado) |
 > | Pré-condições verificadas | **12/12** checkpoints = **9/9** famílias validados na B200 `sm_100` (§3.1) · **4/4** datasets no Sauron com contagens reais (§4.1) |
-> | Jobs da Fase 3 submetidos | **nenhum** (kit gerado em `sauron_jobs/phase3/`, **não** submetido) |
-> | Decisões pendentes do Gestor | §9 (custo SAM 3 em COCO, condições Tri-Layer, negativas LVIS) |
-> | Assinatura do Gestor | ☐ `________________________`  Data: `____/____/2026` |
+> | Jobs da Fase 3 submetidos | **nenhum** no congelamento (kit em `sauron_jobs/phase3/`; 1º passo = sync + regerar minival LVIS + smoke) |
+> | Decisões do Gestor | **4/4 RESOLVIDAS** em 2026-12-10 (§9) |
+> | Aprovação do Gestor | ☑ **Aprovado pelo Gestor** — Data: **10/12/2026** (decisões #1–#4 da §9) |
 >
-> Ao assinar, o status passa a `v2 — FROZEN` e qualquer mudança em §1–§6 vira **emenda datada** (§8).
+> Congelado: qualquer mudança em §1–§6 a partir daqui é **emenda datada** (§8).
 
 **Projeto:** VisionModels — Robustez e Confiabilidade de OVOD/OVIS sob Degradação Realista de Captura
 **Documento-mãe:** `docs/PLANO_PESQUISA_A1.md` (v3, aprovado pelo Gestor 2026-12-07)
@@ -73,7 +73,14 @@ Hardware: NVIDIA B200 MIG `3g.90gb` (Blackwell `sm_100`), `torch 2.13.0+cu130`, 
 
 4 datasets núcleo: **LVIS v1 minival (federado)**, **COCO val2017**, **Occluded COCO**, **Separated COCO**. COCO-O é **opcional sob gate 🔴**. Detalhes em `configs/benchmark.yaml`.
 
-**Protocolo LVIS federado (crítico):** para cada imagem avalia-se o conjunto **`pos ∪ K neg`** — todas as categorias positivas anotadas na imagem mais **K = 12** categorias negativas amostradas deterministicamente (seed-mestre) do vocabulário (faixa pré-registrada 10–15). Isso evita > 200 M *forward passes* em modelos *per-concept* (SAM 3/APE) e torna a métrica de presença/ausência bem-definida. A amostragem de negativas é **fixada por seed** e idêntica entre modelos.
+**Protocolo LVIS federado (crítico):** para cada imagem avalia-se o conjunto **`pos ∪ K neg`** — todas as categorias positivas anotadas na imagem mais **até K = 12** categorias negativas (faixa pré-registrada 10–15). Isso evita > 200 M *forward passes* em modelos *per-concept* (SAM 3/APE) e torna a métrica de presença/ausência bem-definida. A amostragem de negativas é **fixada por seed** e idêntica entre modelos.
+
+**Regra das negativas (congelada — decisão do Gestor #1, 2026-12-10; `scripts/fetch_datasets.py::sample_official_negatives`):**
+1. As K negativas são amostradas **estritamente dentro das `neg_category_ids` OFICIAIS** da imagem (categorias que os anotadores do LVIS verificaram como **ausentes**) — nunca do vocabulário inteiro.
+2. Qualquer categoria **positiva** (anotada na imagem) e qualquer `not_exhaustive_category_ids` é **sempre excluída** do sorteio (defesa contra inconsistências do JSON).
+3. Se restarem > K candidatas: sorteio sem reposição com RNG semeado por `blake2b(master | image_id | "lvis_neg" | K)` (seed-mestre `20261207`) — 100 % determinístico.
+4. Se a imagem tiver **≤ K** `neg_category_ids` oficiais válidas: usam-se **todas** elas; **nenhuma negativa não verificada é inventada** (a imagem fica com < K negativas; contagem registrada em `info.neg_stats` do JSON).
+5. A lista oficial completa é preservada em `neg_category_ids_official` (auditoria); o JSON marca `info.neg_sampling = "official_neg_only_v2"`. O minival `lvis_v1_minival_val2017.json` é **regerado no Sauron antes do 1º job** (a versão anterior amostrava fora das oficiais — bug corrigido antes de qualquer resultado da Fase 3).
 
 ### 4.1 Contagens reais no Sauron (verificadas em 2026-12-10, `~/workspace/VisionModels/data`)
 
@@ -90,7 +97,7 @@ Todas as imagens vêm de COCO val2017 (0 faltantes). Pico de disco do projeto: 2
 - **Formato real dos `.pkl`:** `list` de registros `[file_name, class_name, aux_int, bbox, RLE]`; `bbox` é **xywh** no Occluded e **xyxy** no Separated (como no `CocoOccludedSeparatedMetric` do mmdet; verificado nos dados); RLE = máscara visível. `class_name` → `category_id` COCO via `instances_val2017.json` (fallback: tabela COCO-80).
 - **GT parcial:** só os objetos oclusos/separados estão listados ⇒ AP **não** é a métrica primária (objetos não listados viram FP). Primária: **recall por objeto** — GT recuperado se há detecção da mesma classe com `score ≥ 0,3` e `IoU ≥ 0,75` (caixa; e máscara, para modelos com máscara). AP é reportado só como diagnóstico.
 - **Vocabulário de consulta:** as 80 classes COCO (como um detector fechado do mmdet), nunca só as classes presentes (evita vocabulário-oráculo).
-- **Condições:** só `clean` por padrão (é o eixo de oclusão **real**); cruzar com Trilha A/B é decisão do Gestor (§9).
+- **Condições (congeladas — decisão do Gestor #3): 7** — `clean`, `low_light:3`, `defocus_blur:3`, `motion_blur:3`, `resolution:3`, `realesrgan:moderate`, `bsrgan:moderate`. Cruzamento *oclusão real × degradação*: os 4 eixos principais de captura adversa (pouca luz, desfoque, movimento, resolução) na severidade média + as 2 famílias compostas no tier `moderate`, sem explodir o orçamento de GPU-h. JPEG e superexposição ficam fora do Tri-Layer (cobertos em LVIS/COCO).
 
 ### 4.3 Escala
 
@@ -101,16 +108,16 @@ Todas as imagens vêm de COCO val2017 (0 faltantes). Pico de disco do projeto: 2
 Todas as degradações são **determinísticas** por `seed = blake2b(master | image_id | axis | severity)`; imagens **não** são cacheadas. Parâmetros completos em `configs/benchmark.yaml`.
 
 ### 5.1 Trilha A (isolada, 5 severidades)
-- **Oclusão:** real (Occluded/Separated COCO) + sintética *cut-paste object-aware* em 3 tiers por razão de área visível {>0,75; 0,50–0,75; <0,50}. **Regra de GT (congelada):** detecção avalia contra a **caixa amodal**; segmentação (`mask-AP`/`Boundary-AP`) avalia contra a **máscara visível `M_vis = M_orig \ M_oclusor`**.
+- **Oclusão:** real (Occluded/Separated COCO) + sintética *cut-paste object-aware* em 3 tiers por razão de área visível {>0,75; 0,50–0,75; <0,50} (alvos `light` 0,85 · `moderate` 0,62 · `severe` 0,35). **Regra de GT (congelada):** detecção avalia contra a **caixa amodal**; segmentação (`mask-AP`/`Boundary-AP`) avalia contra a **máscara visível `M_vis = M_orig \ M_oclusor`**. Implementação (`run_benchmark.py`, condição `occlusion:<tier>`): toda instância com máscara ≥ 32×32 px recebe um oclusor (elipse com textura real deslocada da própria imagem) dimensionado para o tier, em sequência com um RNG por `(image_id, "occlusion", tier)`; para **cada** instância `M_vis = M_orig \ ∪ oclusores`; a razão visível alcançada é registrada por shard. Executada em **COCO val2017** (GT exaustivo com máscaras) no bloco de ablação da Fase 3 (§7.1).
 - **Iluminação — pouca luz:** modelo **físico em RGB linear** (inversa do gamma → atenuação de exposição α ∈ {0,50; 0,30; 0,15; 0,08; 0,04} → ruído sensor Poisson-Gaussiano → gamma). **Não** usar `brightness` HSV do ImageNet-C.
 - **Iluminação — superexposição:** ganho ∈ {1,5; 2,0; 3,0; 4,5; 6,0} + *clipping* + contraste.
-- **Resolução:** down→up bicúbico, fator ∈ {2,3,4,6,8} (grade nativa) **+ ablação em resolução nativa** (GT reescalado) para separar interpolação de perda real.
+- **Resolução:** down→up bicúbico, fator ∈ {2,3,4,6,8} (grade nativa) **+ ablação em resolução nativa** (GT reescalado) para separar interpolação de perda real. Ablação = condição `resolution_native:<1..5>`: a imagem reduzida é entregue ao modelo **sem** voltar à grade; na avaliação as caixas GT são multiplicadas pela escala real (`⌊w/f⌋/w`, `⌊h/f⌋/h`) e as máscaras GT reduzidas por área (limiar 0,5). Executada em **COCO val2017** no bloco de ablação (§7.1).
 - **Defocus blur:** kernel disco (ImageNet-C), 5 severidades.
 - **Motion blur:** kernel linear direcional (ImageNet-C), 5 severidades.
 - **JPEG (controle):** q ∈ {70,50,35,25,15}.
 
 ### 5.2 Trilha B (composta realista, 3 tiers)
-- **Real-ESRGAN 2ª ordem** (2× blur→resize→ruído→JPEG + sinc) e **BSRGAN** (shuffle), com **faixas FIXAS de parâmetros por tier** (light/moderate/severe) — ver `benchmark.yaml`.
+- **Real-ESRGAN 2ª ordem** (2× blur→resize→ruído→JPEG + sinc) e **BSRGAN** (shuffle), com **faixas FIXAS de parâmetros por tier** (light/moderate/severe) — ver `benchmark.yaml`. (`light` ≡ `mild` em `track_b.py`: mesmos parâmetros; alias corrigido antes da Fase 3 — sem ele `*:light` falhava em runtime.)
 - **Proibido:** *rejection sampling* para atingir faixa-alvo de LPIPS (introduz viés de seleção por textura). IQA (PSNR/SSIM/LPIPS/NIQE) é **medida a posteriori** como covariável contínua, nunca como filtro.
 
 ## 6. Métricas e famílias estatísticas — congeladas
@@ -137,19 +144,24 @@ Cada hipótese H1–H5 mapeia a uma família e a um conjunto de comparações **
 - Código, configs e manifestos no repositório; checkpoints/caches espelhados em HF privado com SHA256.
 
 ### 7.1 Execução da Fase 3 (kit `sauron_jobs/phase3/`, gerado por `scripts/generate_phase3_jobs.py`)
-- **Matriz:** 37 condições (1 limpa + 6 eixos × 5 severidades + 2 famílias × 3 tiers) em LVIS e COCO; Tri-Layer em `clean`. Modelos per-concept (SAM 3, APE) usam o subset COCO estratificado de **2 000** imagens (`benchmark.yaml`).
+- **Matriz principal:** 37 condições (1 limpa + 6 eixos × 5 severidades + 2 famílias × 3 tiers) em LVIS e COCO; **Tri-Layer em 7 condições** (§4.2: `clean low_light:3 defocus_blur:3 motion_blur:3 resolution:3 realesrgan:moderate bsrgan:moderate`). Modelos per-concept (SAM 3, APE) usam o subset COCO estratificado de **2 000** imagens (`benchmark.yaml`); **SAM 3 em COCO mantido em 2 000 imagens × 80 classes** (decisão do Gestor #2, opção a), a calibrar após o smoke de 30 min.
+- **Bloco de ablação (decisão do Gestor #4):** 8 condições em **COCO val2017** — oclusão sintética `occlusion:{light,moderate,severe}` + `resolution_native:{1..5}` (§5.1) — em jobs próprios `p3_<modelo>_abl*` (`--run-tag abl`, summaries separados), particionados para **≤ ~3 GPU-h estimadas por shard** (cabem em `max_time: 4h`).
+- **Smoke (`job_p3_smoke.yaml`, `max_time: 30m`, Regra 8):** 8 imgs/dataset com `yolo_world_s` + `sam3`: LVIS (`clean`, `realesrgan:severe`), COCO (`clean`, `realesrgan:light`, `occlusion:moderate`, `resolution_native:3`), Occluded/Separated `.pkl` (`clean`, `low_light:3`).
+- **Totais estimados (`MANIFEST.md`):** matriz principal **90 jobs ≈ 721 GPU-h** + ablação **35 jobs ≈ 82 GPU-h** = **125 jobs ≈ 803 GPU-h** (+ smoke + latência = 127 yamls). SAM 3 ≈ 399 GPU-h na matriz principal (shards de ≈ 25 GPU-h → ~8 reenvios com resume cada) + ≈ 47 GPU-h na ablação. Estimativas grosseiras, recalibradas após o smoke.
 - **Jobs:** todos `ephemeral: true` (sem cota, preemptáveis), `vram: 20`, `memory: 32g`, `max_time: 4h`; modelos rápidos (YOLO-World, YOLOE, OWLv2-base, OmDet-Turbo) em 1 job inteiro; demais em shards `--shard-idx/--num-shards` (`--skip-metrics`: métricas finais recomputadas sem GPU dos caches unidos). Resume por (modelo, dataset, condição, shard).
-- **Ordem:** smoke curto (30 min, Regra 8) → latência B200 → rápidos → particionados. Estimativa e lista completa em `sauron_jobs/phase3/MANIFEST.md`.
+- **Ordem:** sync + regerar minival LVIS (negativas oficiais) → smoke curto (30 min, Regra 8) → latência B200 → rápidos → particionados → bloco de ablação. Estimativa e lista completa em `sauron_jobs/phase3/MANIFEST.md`.
 
 ## 8. Controle de emendas
 Qualquer alteração a §1–§6 após o fechamento é registrada aqui como **emenda datada** com (a) motivo, (b) se ocorreu antes/depois de ver resultados, (c) impacto nas hipóteses. A redução LVIS 5k→2k (§4) é a única flexibilização pré-autorizada, condicionada a custo (não a resultados).
 
 | Data | Emenda | Antes de ver resultados? | Justificativa |
 |---|---|---|---|
+| 2026-12-10 | **v2 → `v2 — FROZEN ✅` (aprovação do Gestor):** §9 resolvida — (1) negativas LVIS só dentro das `neg_category_ids` oficiais (bug de `fetch_datasets.py` corrigido; minival regerado antes da Fase 3); (2) SAM 3 em COCO mantido (2 000 × 80); (3) Tri-Layer em 7 condições; (4) oclusão sintética (3 tiers) + `resolution_native` (5) no kit, em COCO. Também: alias `light ≡ mild` na Trilha B (bug que quebraria `*:light`) | **Sim** — nenhum job da Fase 3 executado | Decisões pré-registradas do Gestor; nenhuma hipótese (§2) alterada; correções de bug sem acesso a resultados |
 | 2026-12-10 | **v1 → v2 (pré-congelamento):** contagens reais dos 4 datasets (Separated COCO = 3 522 objetos, não 3 144); protocolo Tri-Layer por recall@IoU 0,75 (GT parcial) com vocabulário COCO-80; formato real dos `.pkl` (xywh/xyxy); Gate 0 fechado (12/12 checkpoints na B200); fixes G-DINO `98fff48` e federado por imagem `091afaf`; protocolo de latência fixado; plano de execução da Fase 3 | **Sim** — nenhum job da Fase 3 executado; só piloto exploratório (n = 200, Fase 2) | Alinhar o pré-registro aos dados e ao código reais antes do congelamento; nenhuma hipótese (§2) alterada |
 
-## 9. Decisões pendentes do Gestor (🔴, antes do congelamento)
+## 9. Decisões do Gestor — ✅ RESOLVIDAS (2026-12-10)
 
-1. **Custo do SAM 3 em COCO (80 conceitos/img).** Estimativa grosseira do kit: ≈ 325 GPU-h só para SAM 3 (≈ 214 h no subset COCO de 2 000 imgs × 37 condições, ≈ 99 h em LVIS), de ≈ 623 GPU-h no total. Opções: (a) manter (jobs efêmeros, sem cota); (b) reduzir o subset COCO per-concept (ex.: 1 000); (c) em COCO, consultar `pos ∪ K neg` também para modelos per-concept (muda a métrica de COCO para federada nesses modelos). Recomendação: decidir após o smoke medir o s/img real com 80 conceitos.
-2. **Condições no Tri-Layer:** só `clean` (padrão) vs. `clean` + subconjunto da Trilha A/B (oclusão × degradação).
-3. **Negativas LVIS:** `scripts/fetch_datasets.py` substitui as `neg_category_ids` oficiais (verificadas como ausentes) por K = 12 amostradas de categorias não verificadas, e não exclui as positivas do sorteio. Uma categoria sorteada pode estar presente sem anotação (FP espúrio). Opções: (a) manter, documentando como limitação; (b) amostrar as K negativas **dentro** das `neg_category_ids` oficiais (preferível; exige regerar o JSON antes da Fase 3).
+1. **Custo do SAM 3 em COCO (80 conceitos/img)** — ✅ **RESOLVIDO: opção (a), manter** 2 000 imagens × 80 classes nos jobs `--ephemeral`; calibrar s/img e nº de shards após o smoke de 30 min. (Estimativa original: ≈ 325 GPU-h para SAM 3 de ≈ 623 no total; com Tri-Layer em 7 condições e o bloco de ablação: ≈ 446 GPU-h de ≈ 803 — §7.1.)
+2. **Condições no Tri-Layer** — ✅ **RESOLVIDO:** `clean` + subconjunto enxuto e balanceado: `low_light:3`, `defocus_blur:3`, `motion_blur:3`, `resolution:3`, `realesrgan:moderate`, `bsrgan:moderate` (**7 condições**; §4.2, §7.1, `MANIFEST.md`).
+3. **Negativas LVIS** — ✅ **RESOLVIDO: opção (b)** — amostragem das K = 12 negativas **estritamente dentro das `neg_category_ids` oficiais**, excluindo positivas e `not_exhaustive_category_ids`; com < K oficiais usam-se todas, sem inventar negativas; determinística por seed-mestre (§4). Testes: `tests/test_lvis_negatives.py`. O minival é regerado no Sauron antes do 1º job.
+4. **Oclusão sintética e ablação `resolution_native`** — ✅ **RESOLVIDO:** incluídas no kit da Fase 3 como bloco de ablação em COCO val2017 (`occlusion:{light,moderate,severe}` com caixa vs. amodal e máscara vs. `M_vis`; `resolution_native:{1..5}` com GT reescalado), shards ≤ ~3 GPU-h; smoke cobre 1 condição de cada (§5.1, §7.1). Testes: `tests/test_occlusion_resolution_native.py`.

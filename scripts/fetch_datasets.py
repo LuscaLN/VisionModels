@@ -11,7 +11,10 @@ Total ~1,2 GB — SEM os 19 GB de train2017.
 
 Idempotente: pula artefatos já presentes; retoma downloads parciais (.part).
 O minival LVIS é gerado com manifesto DETERMINÍSTICO de K negativas por imagem
-(via derive_seed), para o protocolo federado.
+(via derive_seed), para o protocolo federado. As K negativas são amostradas
+ESTRITAMENTE dentro das `neg_category_ids` OFICIAIS da imagem (categorias que os
+anotadores do LVIS verificaram como AUSENTES), nunca do vocabulário inteiro —
+ver `sample_official_negatives` e docs/PREREGISTRATION.md §4.
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ import sys
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Dict, Iterable, List, Set
 
 # permite rodar como script (sem instalar o pacote)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -87,6 +91,65 @@ def fetch_coco(root: Path) -> None:
         _unzip_member(ann_zip, "instances_val2017.json", coco / "annotations" / "instances_val2017.json")
 
 
+def sample_official_negatives(
+    image_id: int,
+    official_neg_ids: Iterable[int],
+    positive_ids: Iterable[int],
+    not_exhaustive_ids: Iterable[int] = (),
+    k_neg: int = 12,
+    seed: int = MASTER_SEED,
+) -> List[int]:
+    """K negativas determinísticas de uma imagem LVIS, só entre as `neg_category_ids` OFICIAIS.
+
+    Regra (pré-registrada, docs/PREREGISTRATION.md §4):
+      1. candidatas = `neg_category_ids` oficiais da imagem (verificadas como ausentes);
+      2. exclui SEMPRE qualquer categoria positiva (anotada na imagem) e qualquer
+         `not_exhaustive_category_ids` (defesa contra inconsistências do JSON);
+      3. se restarem > K candidatas: sorteio sem reposição com RNG semeado por
+         blake2b(master | image_id | "lvis_neg" | K) — idêntico entre máquinas/modelos;
+      4. se restarem <= K: usa TODAS as candidatas oficiais. NUNCA inventa negativas
+         não verificadas (a imagem fica com < K negativas).
+    Retorna a lista ordenada de category_ids.
+    """
+    import numpy as np
+
+    excluded: Set[int] = {int(c) for c in positive_ids} | {int(c) for c in not_exhaustive_ids}
+    candidates = sorted({int(c) for c in official_neg_ids} - excluded)
+    if len(candidates) <= k_neg:
+        return candidates
+    rng = np.random.default_rng(derive_seed(int(image_id), "lvis_neg", k_neg, seed))
+    chosen = rng.choice(np.asarray(candidates, np.int64), size=k_neg, replace=False)
+    return sorted(int(c) for c in chosen)
+
+
+def apply_official_negatives(data: Dict, k_neg: int = 12, seed: int = MASTER_SEED) -> Dict[str, int]:
+    """Reescreve `neg_category_ids` de cada imagem de `data` (LVIS) com `sample_official_negatives`.
+
+    Preserva a lista oficial completa em `neg_category_ids_official` (auditoria).
+    Idempotente: se a imagem já tiver `neg_category_ids_official`, parte dela.
+    Retorna estatísticas (nº de imagens com < K negativas oficiais etc.).
+    """
+    pos_by_img: Dict[int, Set[int]] = {}
+    for a in data.get("annotations", []):
+        pos_by_img.setdefault(int(a["image_id"]), set()).add(int(a["category_id"]))
+    stats = {"n_images": 0, "n_lt_k": 0, "n_zero": 0, "n_neg_total": 0}
+    for im in data["images"]:
+        iid = int(im["id"])
+        official = im.get("neg_category_ids_official", im.get("neg_category_ids", []))
+        official = sorted(int(c) for c in official)
+        neg = sample_official_negatives(
+            iid, official, pos_by_img.get(iid, set()),
+            im.get("not_exhaustive_category_ids", []), k_neg=k_neg, seed=seed,
+        )
+        im["neg_category_ids_official"] = official
+        im["neg_category_ids"] = neg
+        stats["n_images"] += 1
+        stats["n_neg_total"] += len(neg)
+        stats["n_lt_k"] += int(len(neg) < k_neg)
+        stats["n_zero"] += int(len(neg) == 0)
+    return stats
+
+
 def fetch_lvis_minival(root: Path, k_neg: int = 12, seed: int = MASTER_SEED) -> None:
     lvis = root / "lvis"
     lvis.mkdir(parents=True, exist_ok=True)
@@ -103,7 +166,6 @@ def fetch_lvis_minival(root: Path, k_neg: int = 12, seed: int = MASTER_SEED) -> 
 
     with open(raw, "r", encoding="utf-8") as f:
         data = json.load(f)
-    cat_ids = [int(c["id"]) for c in data["categories"]]
 
     def in_val(im):
         if present is None:
@@ -113,22 +175,26 @@ def fetch_lvis_minival(root: Path, k_neg: int = 12, seed: int = MASTER_SEED) -> 
 
     keep_imgs = [im for im in data["images"] if in_val(im)]
     keep_ids = {int(im["id"]) for im in keep_imgs}
-
-    # manifesto determinístico de K negativas por imagem (federação)
-    for im in keep_imgs:
-        iid = int(im["id"])
-        present_cats = set(im.get("not_exhaustive_category_ids", [])) | set(im.get("neg_category_ids", []))
-        rng = __import__("numpy").random.default_rng(derive_seed(iid, "lvis_neg", seed))
-        candidates = [c for c in cat_ids if c not in present_cats]
-        chosen = rng.choice(candidates, size=min(k_neg, len(candidates)), replace=False)
-        im["neg_category_ids"] = sorted(int(c) for c in chosen)
-
     keep_anns = [a for a in data["annotations"] if int(a["image_id"]) in keep_ids]
+
+    # manifesto determinístico de K negativas por imagem (federação), SÓ dentro das
+    # neg_category_ids oficiais (verificadas ausentes); positivas sempre excluídas.
+    stats = apply_official_negatives({"images": keep_imgs, "annotations": keep_anns}, k_neg=k_neg, seed=seed)
+    print(f"[info] negativas LVIS: {stats['n_neg_total']} no total; "
+          f"{stats['n_lt_k']} imgs com < K={k_neg} oficiais ({stats['n_zero']} sem nenhuma)")
+
     out = {
         "images": keep_imgs,
         "annotations": keep_anns,
         "categories": data["categories"],
-        "info": {"description": f"LVIS v1 minival (val2017), K={k_neg} negativas determinísticas"},
+        "info": {
+            "description": f"LVIS v1 minival (val2017), até K={k_neg} negativas determinísticas "
+                           f"amostradas só dentro das neg_category_ids oficiais",
+            "neg_sampling": "official_neg_only_v2",
+            "k_neg": k_neg,
+            "master_seed": seed,
+            "neg_stats": stats,
+        },
     }
     out_path = lvis / "lvis_v1_minival_val2017.json"
     with open(out_path, "w", encoding="utf-8") as f:

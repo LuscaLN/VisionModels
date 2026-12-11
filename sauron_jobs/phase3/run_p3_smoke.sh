@@ -35,7 +35,8 @@ python -c "import clip" 2>/dev/null || python -m pip install --no-input -c const
 OUT="results/phase3_smoke"
 mkdir -p "$OUT"
 CONDS_0="clean realesrgan:severe"
-CONDS_1="clean"
+CONDS_1="clean realesrgan:light occlusion:moderate resolution_native:3"
+CONDS_2="clean low_light:3"
 
 echo "## yolo_world_s · lvis_minival_federated · shard $SHARD_IDX/$NUM_SHARDS"
 # shellcheck disable=SC2086
@@ -54,7 +55,7 @@ python -u scripts/run_benchmark.py \
   --model yolo_world_s \
   --dataset coco_val2017 \
   --max-images 8 \
-  --conditions $CONDS_0 \
+  --conditions $CONDS_1 \
   --shard-idx "$SHARD_IDX" --num-shards "$NUM_SHARDS" \
   --out-dir "$OUT" $SKIP_METRICS \
   --resume --compute-iqa
@@ -65,7 +66,7 @@ python -u scripts/run_benchmark.py \
   --model yolo_world_s \
   --dataset occluded_coco \
   --max-images 8 \
-  --conditions $CONDS_1 \
+  --conditions $CONDS_2 \
   --shard-idx "$SHARD_IDX" --num-shards "$NUM_SHARDS" \
   --out-dir "$OUT" $SKIP_METRICS \
   --resume --compute-iqa
@@ -76,7 +77,7 @@ python -u scripts/run_benchmark.py \
   --model yolo_world_s \
   --dataset separated_coco \
   --max-images 8 \
-  --conditions $CONDS_1 \
+  --conditions $CONDS_2 \
   --shard-idx "$SHARD_IDX" --num-shards "$NUM_SHARDS" \
   --out-dir "$OUT" $SKIP_METRICS \
   --resume --compute-iqa
@@ -98,7 +99,7 @@ python -u scripts/run_benchmark.py \
   --model sam3 \
   --dataset coco_val2017 \
   --max-images 8 \
-  --conditions $CONDS_0 \
+  --conditions $CONDS_1 \
   --shard-idx "$SHARD_IDX" --num-shards "$NUM_SHARDS" \
   --out-dir "$OUT" $SKIP_METRICS \
   --resume --compute-iqa
@@ -109,7 +110,7 @@ python -u scripts/run_benchmark.py \
   --model sam3 \
   --dataset occluded_coco \
   --max-images 8 \
-  --conditions $CONDS_1 \
+  --conditions $CONDS_2 \
   --shard-idx "$SHARD_IDX" --num-shards "$NUM_SHARDS" \
   --out-dir "$OUT" $SKIP_METRICS \
   --resume --compute-iqa
@@ -120,7 +121,7 @@ python -u scripts/run_benchmark.py \
   --model sam3 \
   --dataset separated_coco \
   --max-images 8 \
-  --conditions $CONDS_1 \
+  --conditions $CONDS_2 \
   --shard-idx "$SHARD_IDX" --num-shards "$NUM_SHARDS" \
   --out-dir "$OUT" $SKIP_METRICS \
   --resume --compute-iqa

@@ -3,3 +3,5 @@
 *.py    text eol=lf
 *.yaml  text eol=lf
 *.yml   text eol=lf
+# Kit da Fase 3 (MANIFEST gerado em LF; teste de sincronia compara bytes)
+sauron_jobs/**/*.md text eol=lf

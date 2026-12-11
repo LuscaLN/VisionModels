@@ -226,21 +226,29 @@ def occlusion_synth(
     bbh = ys.max() - ys.min() + 1
     angle = float(rng.uniform(0, 180))
 
-    yy, xx = np.ogrid[:h, :w]
     needed_occluded = 1.0 - target_ratio
-    occ_mask = np.zeros((h, w), dtype=bool)
+    # Janela local: a maior elipse (t = 1.2) cabe num quadrado de meio-lado
+    # max(ax, ay) em torno do centro; fora dela `ell` é sempre False. Calcular só
+    # na janela dá o MESMO resultado (bit a bit) que na imagem inteira, ~10-50x mais rápido.
+    r_max = max(1.0, 1.2 * max(bbw, bbh) / 2.0) + 2.0
+    y0w, y1w = max(0, int(np.floor(cy - r_max))), min(h, int(np.ceil(cy + r_max)) + 1)
+    x0w, x1w = max(0, int(np.floor(cx - r_max))), min(w, int(np.ceil(cx + r_max)) + 1)
+    yy, xx = np.ogrid[y0w:y1w, x0w:x1w]
+    mask_win = mask[y0w:y1w, x0w:x1w]
+    th = np.deg2rad(angle)
+    xr0 = (xx - cx) * np.cos(th) + (yy - cy) * np.sin(th)
+    yr0 = -(xx - cx) * np.sin(th) + (yy - cy) * np.cos(th)
+    ell = np.zeros(mask_win.shape, dtype=bool)
     # cresce o semi-eixo da elipse até ocluir a fração necessária do objeto
     for t in np.linspace(0.05, 1.2, 60):
         ax = max(1.0, t * bbw / 2.0)
         ay = max(1.0, t * bbh / 2.0)
-        th = np.deg2rad(angle)
-        xr = (xx - cx) * np.cos(th) + (yy - cy) * np.sin(th)
-        yr = -(xx - cx) * np.sin(th) + (yy - cy) * np.cos(th)
-        ell = (xr / ax) ** 2 + (yr / ay) ** 2 <= 1.0
-        frac = (mask & ell).sum() / area
-        occ_mask = ell
+        ell = (xr0 / ax) ** 2 + (yr0 / ay) ** 2 <= 1.0
+        frac = (mask_win & ell).sum() / area
         if frac >= needed_occluded:
             break
+    occ_mask = np.zeros((h, w), dtype=bool)
+    occ_mask[y0w:y1w, x0w:x1w] = ell
 
     # textura do oclusor: crop deslocado (roll) da própria imagem
     shift_y = int(rng.integers(h // 4, max(h // 4 + 1, h // 2)))

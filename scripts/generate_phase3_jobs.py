@@ -11,6 +11,13 @@ Lê `configs/models.yaml` (núcleo de modelos) e `configs/benchmark.yaml`
                   TORCH_CUDA_ARCH_LIST, .venv e `run_benchmark.py ... --resume --compute-iqa`
   MANIFEST.md     lista de jobs, ordem recomendada e estimativa de GPU-h
 
+Blocos (decisões do Gestor, PREREGISTRATION v2 FROZEN, 2026-12-10):
+  - matriz principal: 37 condições em LVIS + COCO; Tri-Layer (Occluded/Separated
+    COCO) em `TRILAYER_CONDITIONS` (clean + 6 degradações representativas = 7);
+  - bloco de ablação (`--run-tag abl`, jobs `p3_<modelo>_abl*`): oclusão sintética
+    (3 tiers) + `resolution_native` (5 severidades) em COCO val2017, particionado
+    para caber em ~`--target-hours` por shard.
+
 Agrupamento: 1 job por modelo para os rápidos (YOLO-World/YOLOE/OWLv2-base/
 OmDet-Turbo, inteiros); modelos pesados/médios são particionados em shards
 (`--shard-idx/--num-shards`) dimensionados para caber em ~`--target-hours`.
@@ -42,7 +49,8 @@ AXIS_MAP = {
     "defocus_blur": "defocus_blur",
     "motion_blur": "motion_blur",
     "jpeg": "jpeg",
-    # "occlusion": eixo REAL via Occluded/Separated COCO (datasets), não condição de pixel
+    # "occlusion": eixo REAL via Occluded/Separated COCO (datasets) + sintético no bloco de
+    # ablação (ABLATION_CONDITIONS), pois altera o GT (caixa amodal / máscara visível)
 }
 FAMILY_MAP = {"real_esrgan_2nd_order": "realesrgan", "bsrgan_shuffle": "bsrgan"}
 
@@ -61,6 +69,22 @@ REAL_N_IMAGES = {
     "separated_coco": 1988,
 }
 TRILAYER = {"occluded_coco", "separated_coco"}
+
+# Decisão do Gestor #3 (2026-12-10): oclusão REAL × degradação — subconjunto enxuto e
+# balanceado: 4 eixos de captura adversa na severidade média + 2 famílias compostas (moderate).
+TRILAYER_CONDITIONS = [
+    "clean", "low_light:3", "defocus_blur:3", "motion_blur:3", "resolution:3",
+    "realesrgan:moderate", "bsrgan:moderate",
+]
+# Decisão do Gestor #4: oclusão sintética (3 tiers, razão visível >0,75 / 0,50–0,75 / <0,50;
+# caixa vs. amodal, máscara vs. M_vis) + ablação de resolução nativa (5 sev., GT reescalado).
+ABLATION_CONDITIONS = (
+    [f"occlusion:{t}" for t in ("light", "moderate", "severe")]
+    + [f"resolution_native:{k}" for k in (1, 2, 3, 4, 5)]
+)
+# COCO val2017: GT exaustivo + máscaras -> regra amodal/M_vis e GT reescalado bem definidos.
+ABLATION_DATASETS = ["coco_val2017"]
+ABLATION_TAG = "abl"
 
 # Modelos rápidos: um job inteiro por modelo (sem shard).
 FAST_MODELS = {"yolo_world_l", "yolo_world_s", "yoloe_l", "yoloe_s", "owlv2_base", "omdet_turbo"}
@@ -86,6 +110,12 @@ S_PER_IMG = {
 # custo relativo de consultar as 80 classes COCO vs. ~15 do LVIS federado
 COCO_PROMPT_FACTOR = {"sam3": 80 / 15, "ape": 1.5, "grounded_sam2": 1.5}
 OVERHEAD_S = 0.04  # decode + degradação on-the-fly (CPU), média por imagem
+# oclusão sintética: decode/encode RLE + cut-paste por instância (~0,06 s/img medido em CPU)
+OVERHEAD_BY_AXIS = {"occlusion": 0.10}
+
+
+def _overhead(cond: str) -> float:
+    return OVERHEAD_BY_AXIS.get(cond.split(":", 1)[0], OVERHEAD_S)
 
 
 @dataclass
@@ -103,6 +133,7 @@ class Job:
     max_time: str = "4h"
     note: str = ""
     run_id: str = ""  # run_<run_id>.sh compartilhado pelos shards do mesmo modelo
+    run_tag: str = ""  # --run-tag do runner (summary separado p/ o bloco de ablação)
 
     def __post_init__(self) -> None:
         if not self.run_id:
@@ -156,12 +187,16 @@ def estimate_hours(model: str, plan: Dict[str, Optional[int]], conds: Dict[str, 
     for ds, n in plan.items():
         n_img = n if n is not None else REAL_N_IMAGES[ds]
         s = base * (COCO_PROMPT_FACTOR.get(model, 1.0) if ds != "lvis_minival_federated" else 1.0)
-        total_s += n_img * len(conds[ds]) * (s + OVERHEAD_S)
+        total_s += n_img * sum(s + _overhead(c) for c in conds[ds])
     return total_s / 3600.0
 
 
 def plan_jobs(models_cfg: dict, bench_cfg: dict, target_hours: float, max_shards: int,
-              trilayer_conditions: List[str], only: Optional[List[str]] = None) -> List[Job]:
+              trilayer_conditions: Optional[List[str]] = None,
+              only: Optional[List[str]] = None) -> List[Job]:
+    """Matriz principal: 37 condições em LVIS/COCO + `trilayer_conditions` no Tri-Layer."""
+    if trilayer_conditions is None:
+        trilayer_conditions = list(TRILAYER_CONDITIONS)
     all_conds = build_conditions(bench_cfg)
     jobs: List[Job] = []
     for model in models_cfg["models"]:
@@ -185,14 +220,58 @@ def plan_jobs(models_cfg: dict, bench_cfg: dict, target_hours: float, max_shards
     return jobs
 
 
+def plan_ablation_jobs(models_cfg: dict, bench_cfg: dict, target_hours: float,
+                       only: Optional[List[str]] = None,
+                       conditions: Optional[List[str]] = None) -> List[Job]:
+    """Bloco de ablação (oclusão sintética + resolution_native) em COCO, shards de ~target_hours.
+
+    Sem teto de shards (jobs efêmeros não gastam cota): todo shard cabe em `max_time: 4h`.
+    """
+    conds_l = list(conditions or ABLATION_CONDITIONS)
+    jobs: List[Job] = []
+    for model in models_cfg["models"]:
+        if only and model not in only:
+            continue
+        full = dataset_plan(bench_cfg, model)
+        plan = {d: full[d] for d in ABLATION_DATASETS if d in full}
+        conds = {d: conds_l for d in plan}
+        est = estimate_hours(model, plan, conds)
+        n_shards = max(1, math.ceil(est / target_hours))
+        base = f"p3_{model}_{ABLATION_TAG}"
+        for i in range(n_shards):
+            jid = base if n_shards == 1 else f"{base}_s{i:02d}of{n_shards:02d}"
+            jobs.append(Job(
+                id=jid, model=model, shard_idx=i, num_shards=n_shards,
+                datasets=list(plan), est_hours=est / n_shards,
+                max_images=plan, conditions=conds,
+                skip_metrics=n_shards > 1, run_id=base, run_tag=ABLATION_TAG,
+            ))
+    return jobs
+
+
+SMOKE_CONDITIONS = {
+    "lvis_minival_federated": ["clean", "realesrgan:severe"],
+    # realesrgan:light valida o alias light->mild da Trilha B; + 1 oclusão sintética
+    # e 1 resolution_native (ganchos de GT da ablação)
+    "coco_val2017": ["clean", "realesrgan:light", "occlusion:moderate", "resolution_native:3"],
+    "occluded_coco": ["clean", "low_light:3"],
+    "separated_coco": ["clean", "low_light:3"],
+}
+
+
 def smoke_job(models: List[str]) -> Job:
-    """Job curto (Regra 8): poucos imgs x 2 condições x 4 datasets, antes da matriz."""
+    """Job curto (Regra 8, `max_time: 30m`): 8 imgs/dataset, antes da matriz.
+
+    Cobre os 4 datasets (LVIS federado, COCO, .pkl Tri-Layer), a Trilha B, uma condição
+    de oclusão sintética e uma de `resolution_native`.
+    """
     ds = list(DATASET_MAP.values())
-    conds = {d: (["clean"] if d in TRILAYER else ["clean", "realesrgan:severe"]) for d in ds}
+    conds = {d: list(SMOKE_CONDITIONS[d]) for d in ds}
     return Job(id="p3_smoke", model=",".join(models), shard_idx=0, num_shards=1, datasets=ds,
                est_hours=0.25, max_images={d: 8 for d in ds}, conditions=conds,
                out_dir="results/phase3_smoke", max_time="30m",
-               note="smoke curto (Regra 8): valida loaders .pkl, runner e escrita antes da matriz")
+               note="smoke curto (Regra 8): valida loaders .pkl, LVIS/COCO, oclusão sintética, "
+                    "resolution_native, runner e escrita antes da matriz")
 
 
 # --------------------------------------------------------------------------
@@ -307,7 +386,7 @@ def render_run(job: Job, arch: str) -> str:
                 f"  --conditions ${var}",
                 '  --shard-idx "$SHARD_IDX" --num-shards "$NUM_SHARDS"',
                 '  --out-dir "$OUT" $SKIP_METRICS',
-                "  --resume --compute-iqa",
+                "  --resume --compute-iqa" + (f" --run-tag {job.run_tag}" if job.run_tag else ""),
             ]
             lines.append(" \\\n".join(cmd))
             lines.append("")
@@ -315,8 +394,7 @@ def render_run(job: Job, arch: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_manifest(jobs: List[Job], smoke: Job, conds: List[str], latency_models: List[str]) -> str:
-    total = sum(j.est_hours for j in jobs)
+def _model_rows(jobs: List[Job]) -> List[str]:
     by_model: Dict[str, List[Job]] = {}
     for j in jobs:
         by_model.setdefault(j.model, []).append(j)
@@ -325,50 +403,105 @@ def render_manifest(jobs: List[Job], smoke: Job, conds: List[str], latency_model
         est = sum(j.est_hours for j in js)
         per = js[0].est_hours
         resub = max(1, math.ceil(per / 3.5))
-        grp = "rápido (inteiro)" if m in FAST_MODELS else "particionado"
+        grp = "rápido (inteiro)" if (m in FAST_MODELS and len(js) == 1) else "particionado"
         mi = js[0].max_images
         coco_n = mi.get("coco_val2017") or REAL_N_IMAGES["coco_val2017"]
         rows.append(f"| `{m}` | {grp} | {len(js)} | {per:.1f} | {resub} | {coco_n} | {est:.1f} |")
-    order = [m for m in by_model if m in FAST_MODELS] + [m for m in by_model if m not in FAST_MODELS]
+    return rows
+
+
+def render_manifest(jobs: List[Job], smoke: Job, conds: List[str], latency_models: List[str],
+                    abl_jobs: Optional[List[Job]] = None,
+                    trilayer_conditions: Optional[List[str]] = None) -> str:
+    abl_jobs = list(abl_jobs or [])
+    tri = list(trilayer_conditions or TRILAYER_CONDITIONS)
+    main_total = sum(j.est_hours for j in jobs)
+    abl_total = sum(j.est_hours for j in abl_jobs)
+    total = main_total + abl_total
+    n_all = len(jobs) + len(abl_jobs)
+    by_model: Dict[str, List[Job]] = {}
+    for j in jobs:
+        by_model.setdefault(j.model, []).append(j)
+    order = list(by_model)
     order.sort(key=lambda m: (m not in FAST_MODELS, sum(j.est_hours for j in by_model[m])))
+    abl_conds = sorted({c for j in abl_jobs for cs in j.conditions.values() for c in cs},
+                       key=lambda c: ABLATION_CONDITIONS.index(c) if c in ABLATION_CONDITIONS else 99)
+    max_shard_h = max([j.est_hours for j in abl_jobs] or [0.0])
+    smoke_lines = [f"  - `{d}`: `{' '.join(c)}`" for d, c in smoke.conditions.items()]
     lines = [
         "# Fase 3 — Manifesto do kit de jobs (`--ephemeral`)",
         "",
-        "> Gerado por `scripts/generate_phase3_jobs.py`. **NÃO submeter antes do congelamento do",
-        "> pré-registro v2 pelo Gestor** (`docs/PREREGISTRATION.md`).",
+        "> Gerado por `scripts/generate_phase3_jobs.py`. Pré-registro **`v2 — FROZEN ✅`**",
+        "> (aprovado pelo Gestor em 2026-12-10, `docs/PREREGISTRATION.md`). Submeter só após o",
+        "> checklist §13.4 (sync + regeneração do minival LVIS no Sauron) e o smoke.",
         "",
         "Todos os jobs: `ephemeral: true` · `vram: 20` (B200 MIG 3g.90gb, sm_100) · `memory: 32g` ·",
         "`max_time: 4h` (smoke: `30m`, Regra 8) · `workspace: VisionModels` · `script: wrap_<id>.sh`.",
         "Resume por (modelo, dataset, condição, shard): reenviar o **mesmo yaml** continua de onde parou",
         "(preempção efêmera ou `max_time`). Saída: `results/phase3/<modelo>/<dataset>/<condição>/`.",
         "",
-        f"**Condições ({len(conds)}):** `{' '.join(conds)}`  ",
-        "Occluded/Separated COCO (eixo de oclusão REAL): só `clean` por padrão (`--trilayer-conditions`).",
-        "Métrica primária Tri-Layer: recall@IoU 0,75 (score ≥ 0,3), caixa e máscara.",
+        "## Condições",
+        "",
+        f"**Matriz principal — LVIS minival federado + COCO val2017 ({len(conds)}):** `{' '.join(conds)}`",
+        "",
+        f"**Tri-Layer — Occluded/Separated COCO, oclusão REAL × degradação ({len(tri)}):** "
+        f"`{' '.join(tri)}`  ",
+        "(clean + 4 eixos de captura adversa na severidade média + 2 famílias compostas em `moderate`;",
+        "decisão do Gestor #3). Métrica primária Tri-Layer: recall@IoU 0,75 (score ≥ 0,3), caixa e máscara.",
+        "",
+        f"**Bloco de ablação — COCO val2017 ({len(abl_conds)}; jobs `p3_<modelo>_{ABLATION_TAG}*`, "
+        f"`--run-tag {ABLATION_TAG}`):** `{' '.join(abl_conds)}`  ",
+        "- `occlusion:<tier>` — oclusão sintética *cut-paste object-aware* em toda instância com máscara",
+        "  ≥ 32×32 px; razão visível alvo `light` > 0,75 · `moderate` 0,50–0,75 · `severe` < 0,50.",
+        "  **Caixa** avaliada contra a caixa **amodal** (GT original); **máscara** contra",
+        "  `M_vis = M_orig \\ ∪ oclusores` (gravada no cache por imagem, `gt_override`).",
+        "- `resolution_native:<1..5>` — imagem reduzida (fator 2/3/4/6/8) entregue ao modelo **sem**",
+        "  voltar à grade; GT (caixas × escala, máscaras por área ≥ 0,5) reescalado na avaliação.",
+        f"- Shards dimensionados para ≤ ~{max_shard_h:.1f} GPU-h (estimado) cada, dentro de `max_time: 4h`.",
+        "",
+        "**Smoke (`job_p3_smoke.yaml`, 8 imgs/dataset, `max_time: 30m`):**",
+        *smoke_lines,
         "",
         "## Ordem recomendada",
         "",
-        "1. Checklist §13.4 no nó de login: `git pull` (auth temporária), `sh sauron_jobs/git_snapshot.sh`,",
-        "   `sauron submit -f <yaml> --dry-run`.",
+        "1. Checklist §13.4 no nó de login: `git pull` (auth temporária), **regerar o minival LVIS**",
+        "   (`python scripts/fetch_datasets.py --root data` — negativas só oficiais; reusa os downloads),",
+        "   `sh sauron_jobs/git_snapshot.sh`, `sauron submit -f <yaml> --dry-run`.",
         f"2. `{JOB_SUBDIR}/job_{smoke.id}.yaml` — {smoke.note}.",
         f"3. `{JOB_SUBDIR}/job_p3_latency.yaml` — RQ5 (latência fria/quente, p50/p95, VRAM pico) na B200.",
         "4. Modelos rápidos (inteiros), do mais barato ao mais caro: "
         + ", ".join(f"`{m}`" for m in order if m in FAST_MODELS) + ".",
         "5. Modelos particionados (shards em paralelo, sem cota): "
         + ", ".join(f"`{m}`" for m in order if m not in FAST_MODELS) + ".",
-        "6. Ao fim de cada modelo: métricas finais offline (sem GPU) a partir dos caches unidos dos shards",
+        f"6. Bloco de ablação (`p3_<modelo>_{ABLATION_TAG}*`), mesma ordem de modelos.",
+        "7. Ao fim de cada modelo: métricas finais offline (sem GPU) a partir dos caches unidos dos shards",
         "   (`--skip-metrics` nos jobs particionados), export HF privado + máquina local, limpeza (`< 100 GB`).",
         "",
         "## Jobs por modelo e estimativa de GPU-h",
         "",
+        "### Matriz principal (LVIS + COCO × 37; Tri-Layer × 7)",
+        "",
         "| modelo | grupo | jobs | GPU-h/job (est.) | envios esperados/job (4h) | imgs COCO | GPU-h total (est.) |",
         "|---|---|---|---|---|---|---|",
-        *rows,
-        f"| **total** | | **{len(jobs)}** | | | | **{total:.0f}** |",
+        *_model_rows(jobs),
+        f"| **subtotal** | | **{len(jobs)}** | | | | **{main_total:.0f}** |",
         "",
-        "Estimativa = n_imgs × n_condições × (s/img medido na B200 + "
-        f"{OVERHEAD_S:.2f} s de decode/degradação). s/img: piloto (#5708/#5715) ou smoke (#5557, B1, APE);",
-        "COCO (80 classes) escala o custo de modelos per-concept (SAM 3 ×5,3; APE/Grounded-SAM 2 ×1,5).",
+        f"### Bloco de ablação (COCO × {len(abl_conds)}: oclusão sintética + `resolution_native`)",
+        "",
+        "| modelo | grupo | jobs | GPU-h/job (est.) | envios esperados/job (4h) | imgs COCO | GPU-h total (est.) |",
+        "|---|---|---|---|---|---|---|",
+        *_model_rows(abl_jobs),
+        f"| **subtotal** | | **{len(abl_jobs)}** | | | | **{abl_total:.0f}** |",
+        "",
+        f"**Total do kit: {n_all} jobs da matriz + ablação (+ smoke + latência = {n_all + 2} yamls) · "
+        f"≈ {total:.0f} GPU-h (est.)**",
+        "",
+        "Estimativa = n_imgs × Σ_condições (s/img medido na B200 + "
+        f"{OVERHEAD_S:.2f} s de decode/degradação; {OVERHEAD_BY_AXIS['occlusion']:.2f} s p/ oclusão sintética). "
+        "s/img: piloto (#5708/#5715) ou smoke (#5557, B1, APE);",
+        "COCO (80 classes) escala o custo de modelos per-concept (SAM 3 ×5,3; APE/Grounded-SAM 2 ×1,5);",
+        "`resolution_native` usa o mesmo s/img (conservador). SAM 3 em COCO: 2 000 imgs × 80 classes",
+        "(decisão do Gestor #2, opção a — calibrar após o smoke).",
         "**São estimativas grosseiras**; o smoke e os 1ºs shards calibram os números reais.",
         "",
         "## Arquivos",
@@ -376,9 +509,10 @@ def render_manifest(jobs: List[Job], smoke: Job, conds: List[str], latency_model
         f"- `job_{smoke.id}.yaml` (+ wrap/run) — smoke",
         "- `job_p3_latency.yaml` (+ wrap/run) — latência RQ5 (" + ", ".join(latency_models) + ")",
     ]
-    lines += ["", "Cada `job_<id>.yaml` -> `wrap_<id>.sh` (2 linhas) -> `run_p3_<modelo>.sh <shard> <num_shards>`.", ""]
-    lines += [f"- `job_{j.id}.yaml` — `{j.model}` shard {j.shard_idx}/{j.num_shards}, est. {j.est_hours:.1f} GPU-h"
-              for j in jobs]
+    lines += ["", "Cada `job_<id>.yaml` -> `wrap_<id>.sh` (2 linhas) -> `run_p3_<modelo>[_abl].sh <shard> <num_shards>`.", ""]
+    lines += [f"- `job_{j.id}.yaml` — `{j.model}`{' (ablação)' if j.run_tag else ''} "
+              f"shard {j.shard_idx}/{j.num_shards}, est. {j.est_hours:.1f} GPU-h"
+              for j in jobs + abl_jobs]
     return "\n".join(lines) + "\n"
 
 
@@ -416,14 +550,15 @@ def _write(path: Path, text: str) -> None:
 
 
 def write_kit(out: Path, jobs: List[Job], smoke: Job, conds: List[str], latency_models: List[str],
-              arch: str, clean: bool = True) -> List[Path]:
+              arch: str, clean: bool = True, abl_jobs: Optional[List[Job]] = None,
+              trilayer_conditions: Optional[List[str]] = None) -> List[Path]:
     if clean and out.exists():
         for p in out.iterdir():
             if p.is_file() and (p.suffix in (".yaml", ".sh") or p.name == "MANIFEST.md"):
                 p.unlink()
     written = []
     runs_done = set()
-    for j in [smoke] + jobs:
+    for j in [smoke] + jobs + list(abl_jobs or []):
         wrap = render_wrap(j)
         assert len(wrap) <= 4096, "wrapper excede 4096 chars (Diretriz §12)"
         files = [(f"job_{j.id}.yaml", render_yaml(j)), (f"wrap_{j.id}.sh", wrap)]
@@ -437,7 +572,8 @@ def write_kit(out: Path, jobs: List[Job], smoke: Job, conds: List[str], latency_
     for name, text in (("job_p3_latency.yaml", render_yaml(lat)), ("wrap_p3_latency.sh", render_wrap(lat)),
                        ("run_p3_latency.sh", render_latency_run(latency_models, arch))):
         _write(out / name, text); written.append(out / name)
-    _write(out / "MANIFEST.md", render_manifest(jobs, smoke, conds, latency_models))
+    _write(out / "MANIFEST.md", render_manifest(jobs, smoke, conds, latency_models,
+                                                abl_jobs, trilayer_conditions))
     written.append(out / "MANIFEST.md")
     return written
 
@@ -449,7 +585,9 @@ def main() -> None:
     ap.add_argument("--out", default=str(ROOT / JOB_SUBDIR))
     ap.add_argument("--target-hours", type=float, default=3.0, help="GPU-h alvo por shard (max_time 4h)")
     ap.add_argument("--max-shards", type=int, default=16)
-    ap.add_argument("--trilayer-conditions", nargs="+", default=["clean"])
+    ap.add_argument("--trilayer-conditions", nargs="+", default=list(TRILAYER_CONDITIONS))
+    ap.add_argument("--no-ablation", action="store_true",
+                    help="não gera o bloco occlusion:* + resolution_native:* (COCO)")
     ap.add_argument("--only", nargs="+", default=None, help="restringe a estes modelos")
     ap.add_argument("--arch", default="10.0", help="TORCH_CUDA_ARCH_LIST (B200 = 10.0; V100 = 7.0)")
     ap.add_argument("--dry-run", action="store_true")
@@ -459,14 +597,18 @@ def main() -> None:
     conds = build_conditions(bench_cfg)
     jobs = plan_jobs(models_cfg, bench_cfg, args.target_hours, args.max_shards,
                      args.trilayer_conditions, args.only)
+    abl_jobs = [] if args.no_ablation else plan_ablation_jobs(models_cfg, bench_cfg, args.target_hours, args.only)
     smoke = smoke_job(["yolo_world_s", "sam3"])
     latency_models = list(models_cfg["models"])
-    print(f"{len(conds)} condições · {len(jobs)} jobs · {sum(j.est_hours for j in jobs):.0f} GPU-h (est.)")
-    for j in jobs:
+    tot = sum(j.est_hours for j in jobs + abl_jobs)
+    print(f"{len(conds)} condições (+{len(args.trilayer_conditions)} Tri-Layer, +{len(ABLATION_CONDITIONS)} ablação) · "
+          f"{len(jobs)} + {len(abl_jobs)} jobs · {tot:.0f} GPU-h (est.)")
+    for j in jobs + abl_jobs:
         print(f"  {j.id:40s} {j.est_hours:6.1f} h")
     if args.dry_run:
         return
-    written = write_kit(Path(args.out), jobs, smoke, conds, latency_models, args.arch)
+    written = write_kit(Path(args.out), jobs, smoke, conds, latency_models, args.arch,
+                        abl_jobs=abl_jobs, trilayer_conditions=args.trilayer_conditions)
     print(f"[ok] {len(written)} arquivos em {args.out}")
 
 

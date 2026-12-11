@@ -35,13 +35,27 @@ from visionmodels.utils.seeding import get_rng  # noqa: E402
 PILOT_CONDITIONS = ["clean", "jpeg:2", "jpeg:5", "low_light:3", "defocus_blur:3", "realesrgan:moderate"]
 _TRACK_A_AXES = {"jpeg", "low_light", "overexposure", "resolution", "defocus_blur", "motion_blur"}
 _TRACK_B_FAMILIES = {"realesrgan", "bsrgan"}
+# Oclusão sintética object-aware (Trilha A): `occlusion:<tier>`, tier ∈ {light, moderate, severe}
+# (razão visível alvo >0,75 / 0,50–0,75 / <0,50). Regra de GT (PREREGISTRATION §5.1):
+# caixa = AMODAL (GT original intacto); máscara = VISÍVEL M_vis = M_orig \ ∪ oclusores.
+_OCCLUSION = "occlusion"
+# Ablação de resolução nativa: `resolution_native:<sev>` — imagem reduzida (fator 2/3/4/6/8)
+# entregue ao modelo SEM voltar à grade original; GT (caixas e máscaras) reescalado.
+_RES_NATIVE = "resolution_native"
+# Só instâncias com máscara >= 32x32 px (COCO "medium"+) recebem oclusor próprio: ocluir
+# objetos minúsculos não é interpretável; todas as instâncias têm M_vis recalculada.
+OCCLUSION_MIN_AREA = 32 * 32
 
 
 # --------------------------------------------------------------------------
 # Degradação on-the-fly
 # --------------------------------------------------------------------------
 def parse_condition(cond: str):
-    """'clean' | '<axis>:<severity>' | '<family>:<tier>' -> (kind, name, param)."""
+    """Condição -> (kind, name, param).
+
+    'clean' | '<axis>:<severity>' (Trilha A) | '<family>:<tier>' (Trilha B) |
+    'occlusion:<light|moderate|severe>' | 'resolution_native:<1..5>'.
+    """
     if cond == "clean":
         return ("clean", "clean", None)
     if ":" not in cond:
@@ -51,12 +65,32 @@ def parse_condition(cond: str):
         return ("track_a", name, int(param))
     if name in _TRACK_B_FAMILIES:
         return ("track_b", name, param)
+    if name == _OCCLUSION:
+        if param not in track_a.OCCLUSION_TIERS:
+            raise ValueError(f"tier de oclusão inválido em {cond!r}; use {sorted(track_a.OCCLUSION_TIERS)}")
+        return ("occlusion", name, param)
+    if name == _RES_NATIVE:
+        sev = int(param)
+        if sev not in track_a.SEVERITIES:
+            raise ValueError(f"severidade inválida em {cond!r}; use {track_a.SEVERITIES}")
+        return ("resolution_native", name, sev)
     raise ValueError(f"eixo/família desconhecido em {cond!r}")
 
 
+def condition_needs_gt(cond: str) -> bool:
+    """True se a condição altera o GT (oclusão: máscara visível; resolução nativa: escala)."""
+    return parse_condition(cond)[0] in ("occlusion", "resolution_native")
+
+
 def apply_condition(image_rgb: np.ndarray, cond: str, image_id) -> np.ndarray:
-    """Aplica a condição à imagem (uint8 RGB), determinística via seed por amostra."""
+    """Aplica a condição à imagem (uint8 RGB), determinística via seed por amostra.
+
+    Condições que alteram o GT (`occlusion:*`, `resolution_native:*`) exigem a amostra:
+    use `apply_condition_with_gt`.
+    """
     kind, name, param = parse_condition(cond)
+    if kind in ("occlusion", "resolution_native"):
+        raise ValueError(f"{cond!r} altera o GT: use apply_condition_with_gt(img, cond, sample)")
     if kind == "clean":
         return image_rgb
     if kind == "track_a":
@@ -69,6 +103,100 @@ def apply_condition(image_rgb: np.ndarray, cond: str, image_id) -> np.ndarray:
     fn = track_b.realesrgan_2nd_order if name == "realesrgan" else track_b.bsrgan_shuffle
     out, _meta = fn(image_rgb, param, rng)
     return out
+
+
+def _decode_rle(r) -> np.ndarray:
+    from pycocotools import mask as mu
+
+    counts = r["counts"]
+    rr = {"size": list(r["size"]), "counts": counts.encode("ascii") if isinstance(counts, str) else counts}
+    return mu.decode(rr).astype(bool)
+
+
+def _encode_rle(m: np.ndarray) -> dict:
+    from pycocotools import mask as mu
+
+    r = mu.encode(np.asfortranarray(m.astype(np.uint8)))
+    c = r["counts"]
+    return {"size": [int(r["size"][0]), int(r["size"][1])], "counts": c.decode("ascii") if isinstance(c, bytes) else c}
+
+
+def occlude_sample(image_rgb: np.ndarray, sample, tier: str):
+    """Oclusão sintética object-aware de TODAS as instâncias elegíveis da imagem.
+
+    Cada instância com |M| >= OCCLUSION_MIN_AREA recebe um oclusor (cut-paste,
+    `track_a.occlusion_synth`) que a deixa com a razão visível alvo do tier; os
+    oclusores são aplicados em sequência com um único RNG por (image_id, tier).
+    GT: caixas AMODAIS inalteradas; máscara de CADA instância vira
+    M_vis = M_orig \ (∪ oclusores) (um oclusor pode cobrir outro objeto).
+    Retorna (imagem_ocluída, gt_override).
+    """
+    rles = getattr(sample, "gt_masks_rle", None)
+    if not rles:
+        raise ValueError(f"occlusion:{tier} exige máscaras GT (image_id={sample.image_id})")
+    h, w = image_rgb.shape[:2]
+    masks = []
+    for r in rles:
+        m = _decode_rle(r) if r is not None else None
+        masks.append(m if (m is not None and m.shape == (h, w)) else None)
+    rng = get_rng(sample.image_id, _OCCLUSION, tier)
+    out = image_rgb
+    occ_union = np.zeros((h, w), bool)
+    targets = [i for i, m in enumerate(masks) if m is not None and int(m.sum()) >= OCCLUSION_MIN_AREA]
+    for i in targets:
+        res = track_a.occlusion_synth(out, masks[i], tier, rng)
+        out = res.image
+        occ_union |= res.occluder_mask
+    vis_rles, ratios = [], []
+    for i, m in enumerate(masks):
+        if m is None:
+            vis_rles.append(None)
+            continue
+        v = m & ~occ_union
+        vis_rles.append(_encode_rle(v))
+        if i in targets:
+            ratios.append(float(v.sum()) / float(m.sum()))
+    override = {
+        "kind": "occlusion",
+        "tier": tier,
+        "masks_rle": vis_rles,          # M_vis por instância (mesma ordem do GT)
+        "occluded_idx": targets,
+        "visible_ratio_mean": float(np.mean(ratios)) if ratios else None,
+    }
+    return (out if targets else image_rgb.copy()), override
+
+
+def apply_condition_with_gt(image_rgb: np.ndarray, cond: str, sample):
+    """Como `apply_condition`, mas devolve (imagem, gt_override | None).
+
+    gt_override (gravado no cache, por imagem) permite recomputar as métricas SEM GPU:
+      - occlusion:<tier>         -> {"kind": "occlusion", "masks_rle": [M_vis...], ...}
+      - resolution_native:<sev>  -> {"kind": "resolution_native", "scale": [sx, sy], "size": [h', w']}
+    """
+    kind, name, param = parse_condition(cond)
+    if kind == "occlusion":
+        return occlude_sample(image_rgb, sample, param)
+    if kind == "resolution_native":
+        h, w = image_rgb.shape[:2]
+        small, _f = track_a.resolution(image_rgb, param, mode="native")
+        nh, nw = small.shape[:2]
+        return small, {"kind": "resolution_native", "severity": param,
+                       "scale": [nw / w, nh / h], "size": [nh, nw]}
+    return apply_condition(image_rgb, cond, sample.image_id), None
+
+
+def rescale_gt(boxes_xyxy: np.ndarray, masks: Optional[List[np.ndarray]], override: dict):
+    """GT -> grade reduzida da ablação `resolution_native` (caixas × escala; máscaras por área ≥ 0,5)."""
+    import cv2
+
+    sx, sy = override["scale"]
+    nh, nw = override["size"]
+    b = np.asarray(boxes_xyxy, np.float32).reshape(-1, 4) * np.asarray([sx, sy, sx, sy], np.float32)
+    if masks is None:
+        return b, None
+    out = [cv2.resize(m.astype(np.float32), (int(nw), int(nh)), interpolation=cv2.INTER_AREA) >= 0.5
+           for m in masks]
+    return b, out
 
 
 def load_image_rgb(path: str) -> np.ndarray:
@@ -121,12 +249,12 @@ def run_condition_shard(
 
     import time as _time
 
-    records, psnrs, ssims = [], [], []
+    records, psnrs, ssims, vis_ratios = [], [], [], []
     n_total = len(shard)
     t0 = _time.perf_counter()
     for i, s in enumerate(shard, 1):
         img = load_image_rgb(s.path)
-        deg = apply_condition(img, cond, s.image_id)
+        deg, gt_override = apply_condition_with_gt(img, cond, s)
         img_cat_ids = list(s.query_category_ids) if (
             bundle.federated and (s.pos_category_ids or s.neg_category_ids)
         ) else None
@@ -143,6 +271,10 @@ def run_condition_shard(
         rec = cache_io.prediction_to_record(pred, image_id=s.image_id, model=model.key)
         if img_cat_ids is not None:
             rec["cat_id_space"] = "dataset"
+        if gt_override is not None:
+            rec["gt_override"] = gt_override
+            if gt_override.get("visible_ratio_mean") is not None:
+                vis_ratios.append(gt_override["visible_ratio_mean"])
         records.append(rec)
         if compute_iqa and cond != "clean" and deg.shape == img.shape:
             psnrs.append(psnr(img, deg))
@@ -155,6 +287,9 @@ def run_condition_shard(
     meta = {"n": n, "recomputed": True, "cache_path": str(cache_path)}
     if psnrs:
         meta["iqa"] = {"psnr": float(np.mean(psnrs)), "ssim": float(np.mean(ssims))}
+    if vis_ratios:
+        # auditoria do tier: razão visível média alcançada nas instâncias ocluídas
+        meta["occlusion_visible_ratio_mean"] = float(np.mean(vis_ratios))
     done_path.write_text(json.dumps(meta), encoding="utf-8")
     return meta
 
@@ -204,17 +339,23 @@ def _build_eval_images(bundle, prompts_cat_ids: List[int], cache_path: Path, sha
             "pos_cats": set(s.pos_category_ids),
             "neg_cats": set(s.neg_category_ids),
         }
-        if bundle.has_masks and s.gt_masks_rle is not None and dt_masks is not None:
-            from pycocotools import mask as mu
+        override = (rec or {}).get("gt_override") or {}
+        gt_rles = s.gt_masks_rle
+        if override.get("kind") == "occlusion":
+            gt_rles = override["masks_rle"]          # segmentação contra M_vis; caixa segue amodal
+        if bundle.has_masks and gt_rles is not None and dt_masks is not None:
             gmasks = []
-            for r in s.gt_masks_rle:
+            for r in gt_rles:
                 if r is None:
                     gmasks = None; break
-                rr = {"size": r["size"], "counts": r["counts"].encode("ascii")}
-                gmasks.append(mu.decode(rr).astype(bool))
+                gmasks.append(_decode_rle(r))
             if gmasks is not None:
                 im["gt_masks"] = gmasks
                 im["dt_masks"] = dt_masks
+        if override.get("kind") == "resolution_native":
+            im["gt_boxes"], gm = rescale_gt(im["gt_boxes"], im.get("gt_masks"), override)
+            if gm is not None:
+                im["gt_masks"] = gm
         images.append(im)
     return images
 
@@ -286,6 +427,7 @@ def run_benchmark(
     device: str = "cuda",
     model_factory: Optional[Callable] = None,
     skip_metrics: bool = False,
+    run_tag: str = "",
 ) -> Dict:
     out_dir = Path(out_dir)
     if model_factory is None:
@@ -309,6 +451,7 @@ def run_benchmark(
         "shard": f"{shard_idx}of{num_shards}",
         "n_images": len(shard),
         "federated": bundle.federated,
+        "run_tag": run_tag,
         "conditions": {},
     }
     for cond in conditions:
@@ -325,7 +468,9 @@ def run_benchmark(
         metrics["recomputed"] = meta["recomputed"]
         summary["conditions"][cond] = metrics
 
-    sum_path = out_dir / model_key / bundle.name / f"summary_shard{shard_idx}of{num_shards}.json"
+    # run_tag separa summaries de blocos distintos (ex.: ablação) com o mesmo shard i-of-n
+    tag = f"{run_tag}_" if run_tag else ""
+    sum_path = out_dir / model_key / bundle.name / f"summary_{tag}shard{shard_idx}of{num_shards}.json"
     sum_path.parent.mkdir(parents=True, exist_ok=True)
     sum_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     summary["summary_path"] = str(sum_path)
@@ -347,6 +492,8 @@ def main() -> None:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--skip-metrics", action="store_true",
                     help="só grava predições (cache) — métricas recomputadas offline (runs particionados)")
+    ap.add_argument("--run-tag", default="",
+                    help="sufixo do summary (ex.: 'abl' p/ o bloco occlusion/resolution_native)")
     args = ap.parse_args()
 
     from visionmodels.data import load_dataset
@@ -356,7 +503,7 @@ def main() -> None:
         args.model, bundle, args.conditions, args.out_dir,
         shard_idx=args.shard_idx, num_shards=args.num_shards,
         resume=args.resume, compute_iqa=args.compute_iqa, device=args.device,
-        skip_metrics=args.skip_metrics,
+        skip_metrics=args.skip_metrics, run_tag=args.run_tag,
     )
     print(json.dumps(summary["conditions"], indent=2, ensure_ascii=False)[:2000], flush=True)
     print(f"[done] summary -> {summary['summary_path']}", flush=True)

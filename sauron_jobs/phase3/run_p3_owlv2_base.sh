@@ -32,7 +32,7 @@ done
 OUT="results/phase3"
 mkdir -p "$OUT"
 CONDS_0="clean low_light:1 low_light:2 low_light:3 low_light:4 low_light:5 overexposure:1 overexposure:2 overexposure:3 overexposure:4 overexposure:5 resolution:1 resolution:2 resolution:3 resolution:4 resolution:5 defocus_blur:1 defocus_blur:2 defocus_blur:3 defocus_blur:4 defocus_blur:5 motion_blur:1 motion_blur:2 motion_blur:3 motion_blur:4 motion_blur:5 jpeg:1 jpeg:2 jpeg:3 jpeg:4 jpeg:5 realesrgan:light realesrgan:moderate realesrgan:severe bsrgan:light bsrgan:moderate bsrgan:severe"
-CONDS_1="clean"
+CONDS_1="clean low_light:3 defocus_blur:3 motion_blur:3 resolution:3 realesrgan:moderate bsrgan:moderate"
 
 echo "## owlv2_base · lvis_minival_federated · shard $SHARD_IDX/$NUM_SHARDS"
 # shellcheck disable=SC2086

@@ -17,6 +17,15 @@ import numpy as np
 from scipy import special
 
 TIERS = ("mild", "moderate", "severe")
+# configs/benchmark.yaml e a matriz da Fase 3 usam "light" para o 1º tier; mesmo
+# conjunto de parâmetros que "mild" (sem isso, `realesrgan:light`/`bsrgan:light`
+# levantavam ValueError em runtime).
+TIER_ALIASES = {"light": "mild"}
+
+
+def normalize_tier(tier: str) -> str:
+    """'light' -> 'mild'; demais tiers inalterados."""
+    return TIER_ALIASES.get(tier, tier)
 
 # Faixas fixas de parâmetros por tier (alinhadas a configs/benchmark.yaml track_b).
 REAL_ESRGAN_PARAMS = {
@@ -92,6 +101,7 @@ def _resize_rel(x01: np.ndarray, factor: float, h: int, w: int) -> np.ndarray:
 def realesrgan_2nd_order(img: np.ndarray, tier: str, rng: np.random.Generator) -> Tuple[np.ndarray, Dict]:
     """Degradação de 2ª ordem: 2x (blur -> resize -> ruído -> JPEG) + sinc; volta à grade."""
     img = _check(img)
+    tier = normalize_tier(tier)
     if tier not in REAL_ESRGAN_PARAMS:
         raise ValueError(f"tier invalido: {tier!r}")
     p = REAL_ESRGAN_PARAMS[tier]
@@ -124,6 +134,7 @@ def realesrgan_2nd_order(img: np.ndarray, tier: str, rng: np.random.Generator) -
 def bsrgan_shuffle(img: np.ndarray, tier: str, rng: np.random.Generator) -> Tuple[np.ndarray, Dict]:
     """Degradação BSRGAN: ordem aleatória (determinística) de blur/down/ruído/JPEG."""
     img = _check(img)
+    tier = normalize_tier(tier)
     if tier not in BSRGAN_PARAMS:
         raise ValueError(f"tier invalido: {tier!r}")
     p = BSRGAN_PARAMS[tier]
