@@ -10,16 +10,17 @@ Regra 7 Sauron — NENHUM peso no cwd do projeto:
     YOLOE baixa o encoder de texto (`mobileclip_blt.ts`) por nome relativo;
   - `clip.load` (YOLO-World) recebe `download_root=$HF_HOME/ultralytics/clip`.
 
-YOLO-World pré-codifica o vocabulário em `set_classes()` (latência de texto fria
-separável). YOLOE-seg usa `set_classes(names, get_text_pe(names))` e devolve
-máscaras, convertidas para RLE COCO.
+YOLO-World pré-codifica o vocabulário (`txt_feats`) e YOLOE-seg usa
+`set_classes(names, embeddings)`; em ambos o wrapper mantém um cache de
+embeddings POR NOME DE CLASSE (ver `encode_text`), crucial no LVIS federado.
+YOLOE devolve máscaras, convertidas para RLE COCO.
 """
 from __future__ import annotations
 
 import contextlib
 import os
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -112,15 +113,94 @@ class UltralyticsOVModel(BaseOVModel):
             self.model = YOLO(self.weight_path)
         self.device_id = 0 if (str(self.device).startswith("cuda") and torch.cuda.is_available()) else "cpu"
         self._classes: Optional[List[str]] = None
+        self._txt_cache: Dict[str, object] = {}
+        self.text_encoder_calls = 0  # nº de chamadas ao text encoder (telemetria/testes)
+        self.text_encoded_names = 0  # nº de nomes efetivamente codificados
         self._loaded = True
 
-    def encode_text(self, prompts: Sequence[str]):
-        """Pré-codifica o vocabulário (YOLO-World: set_classes; YOLOE: + get_text_pe)."""
+    # ------------------------------------------------------------------
+    # Cache de embeddings de texto POR NOME DE CLASSE
+    # ------------------------------------------------------------------
+    # LVIS federado: cada imagem consulta uma lista pos ∪ neg diferente (~15 de
+    # 1203 classes). `set_classes(lista)` re-codificava a lista inteira a cada
+    # imagem (e o YOLOE ainda reconstruía o MobileCLIP a cada chamada, pois
+    # `YOLOEModel.get_text_pe` usa `cache_clip_model=False` por padrão) ->
+    # 8-10 s/img. Aqui cada nome passa pelo text encoder UMA vez; depois o
+    # tensor (1, N, D) é montado por concatenação e injetado no modelo.
+    #
+    # Equivalência exata: tokenização com contexto fixo (77) + encoder +
+    # L2-normalize (+ `reprta` e normalize no YOLOE) são todos por linha, então a
+    # linha de uma classe não depende das demais classes do lote. Guardamos o
+    # tensor exatamente como `get_text_pe` devolve (mesmo dtype/device) e o
+    # resultado montado tem o mesmo shape (1, N, D) que `set_classes` produziria.
+
+    def clear_text_cache(self) -> None:
+        """Esvazia o cache por classe (o próximo encode_text re-codifica de verdade)."""
+        self._txt_cache = {}
+        self._classes = None
+
+    def _inner(self):
+        """`WorldModel` / `YOLOEModel` (nn.Module) dentro do wrapper `ultralytics.Model`."""
+        return getattr(self.model, "model", None)
+
+    def _raw_text_pe(self, names: List[str]):
+        """Chama o text encoder do ultralytics para `names` -> tensor (1, k, D)."""
+        inner = self._inner()
+        if inner is not None and hasattr(inner, "get_text_pe"):
+            try:  # mantém o encoder em memória (YOLOE recarregaria o .ts a cada chamada)
+                return inner.get_text_pe(names, cache_clip_model=True)
+            except TypeError:  # versões antigas sem o kwarg
+                return inner.get_text_pe(names)
+        return self.model.get_text_pe(names)
+
+    def _supports_txt_cache(self) -> bool:
+        inner = self._inner()
+        if inner is None or not hasattr(inner, "get_text_pe"):
+            return False
+        if self.is_yoloe:
+            return hasattr(self.model, "set_classes")
+        return hasattr(inner, "txt_feats")
+
+    def _assemble(self, classes: List[str]):
+        torch = self._torch
+        missing = list(dict.fromkeys(c for c in classes if c not in self._txt_cache))
+        if missing:
+            feats = self._raw_text_pe(missing)  # (1, k, D)
+            feats = feats.reshape(-1, len(missing), feats.shape[-1])[0]
+            for name, row in zip(missing, feats):
+                self._txt_cache[name] = row
+            self.text_encoder_calls += 1
+            self.text_encoded_names += len(missing)
+        return torch.stack([self._txt_cache[c] for c in classes], 0).unsqueeze(0)  # (1, N, D)
+
+    def _inject(self, classes: List[str], feats) -> None:
+        if self.is_yoloe:
+            # YOLOE.set_classes(names, embeddings) NÃO re-codifica quando recebe embeddings
+            self.model.set_classes(classes, feats)
+            return
+        # Equivalente a YOLOWorld.set_classes -> WorldModel.set_classes, sem o encoder
+        inner = self._inner()
+        inner.txt_feats = feats
+        inner.model[-1].nc = len(classes)
+        names = [c for c in classes if c != " "]
+        inner.names = names
+        if getattr(self.model, "predictor", None):
+            self.model.predictor.model.names = names
+
+    def encode_text(self, prompts: Sequence[str], force_reencode: bool = False):
+        """Prepara o vocabulário. Classes já vistas vêm do cache (sem text encoder).
+
+        `force_reencode=True` limpa o cache antes (latência FRIA de verdade).
+        """
         if not self._loaded:
             self.load()
+        if force_reencode:
+            self.clear_text_cache()
         classes = list(prompts)
         with _in_dir(self._wdir):
-            if self.is_yoloe and hasattr(self.model, "get_text_pe"):
+            if self._supports_txt_cache():
+                self._inject(classes, self._assemble(classes))
+            elif self.is_yoloe and hasattr(self.model, "get_text_pe"):  # fallback sem cache
                 try:
                     self.model.set_classes(classes, self.model.get_text_pe(classes))
                 except TypeError:  # versões que aceitam só os nomes

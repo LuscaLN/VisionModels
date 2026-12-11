@@ -29,7 +29,7 @@ from visionmodels.degradation import track_a, track_b  # noqa: E402
 from visionmodels.eval import cache_io  # noqa: E402
 from visionmodels.eval import calibration as cal  # noqa: E402
 from visionmodels.eval import metrics_det_seg as M  # noqa: E402
-from visionmodels.eval.iqa import psnr, ssim  # noqa: E402
+from visionmodels.eval.iqa import psnr, ssim, summarize_iqa  # noqa: E402
 from visionmodels.utils.seeding import get_rng  # noqa: E402
 
 PILOT_CONDITIONS = ["clean", "jpeg:2", "jpeg:5", "low_light:3", "defocus_blur:3", "realesrgan:moderate"]
@@ -286,7 +286,7 @@ def run_condition_shard(
     n = cache_io.write_jsonl_zst(cache_path, records)
     meta = {"n": n, "recomputed": True, "cache_path": str(cache_path)}
     if psnrs:
-        meta["iqa"] = {"psnr": float(np.mean(psnrs)), "ssim": float(np.mean(ssims))}
+        meta["iqa"] = summarize_iqa(psnrs, ssims)  # PSNR=inf (img inalterada) fora da média
     if vis_ratios:
         # auditoria do tier: razão visível média alcançada nas instâncias ocluídas
         meta["occlusion_visible_ratio_mean"] = float(np.mean(vis_ratios))

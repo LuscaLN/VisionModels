@@ -19,6 +19,11 @@ Protocolo (pré-registrado em docs/PREREGISTRATION.md §6.1 "Custo"):
   - Hardware: B200 MIG 3g.90gb (sm_100) agora; V100 32 GB (sm_70) quando
     disponível — mesmo script, `--out` diferente.
 
+Checkpoint: o JSON de saída é regravado atomicamente após cada modelo; `--resume`
+pula modelos já gravados com status ok (jobs efêmeros com max_time).
+Caminho frio: `clear_text_cache()` (se o wrapper tiver cache de texto) antes de
+cada `encode_text` cronometrado — a fria re-codifica o texto de verdade.
+
 Saída: JSON com ambiente + por modelo {load_s, process_cold_s, cold/warm/text
 {p50, p95, mean, n}, peak_vram_mb, status}. Funções importáveis (testes usam um
 modelo dummy, sem GPU).
@@ -27,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import traceback
@@ -70,6 +76,17 @@ class _Timer:
         return time.perf_counter() - t0
 
 
+def _drop_text_cache(model) -> None:
+    """Invalida caches de texto do wrapper (ex.: cache por classe do YOLO-World/YOLOE).
+
+    Sem isto a medida "fria" viraria um acerto de cache e subestimaria o custo do
+    text encoder. Wrappers sem cache não expõem o método (no-op).
+    """
+    fn = getattr(model, "clear_text_cache", None)
+    if callable(fn):
+        fn()
+
+
 def measure_model(
     model,
     images: List[np.ndarray],
@@ -89,6 +106,7 @@ def measure_model(
     out["load_s"] = timer(model.load) if hasattr(model, "load") else 0.0
 
     img0 = images[0]
+    _drop_text_cache(model)
     out["process_cold_s"] = timer(lambda: (model.encode_text(prompts), model.predict(img0, prompts)))
 
     model.encode_text(prompts)
@@ -98,6 +116,7 @@ def measure_model(
     cold, warm, text = [], [], []
     for i in range(n):
         img = images[i % len(images)]
+        _drop_text_cache(model)  # FRIA: o texto é re-codificado de verdade (fora do cronômetro)
         t_text = timer(lambda: model.encode_text(prompts))
         t_pred = timer(lambda: model.predict(img, prompts))
         cold.append(t_text + t_pred)
@@ -136,8 +155,40 @@ def load_images(n: int, data_root: str) -> List[np.ndarray]:
     return [load_image_rgb(s.path) for s in bundle.samples]
 
 
+def atomic_write_json(path: Path, obj: Dict) -> None:
+    """Grava JSON de forma atômica (tmp no mesmo diretório + os.replace)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(obj, indent=2, ensure_ascii=False))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_previous(path: Optional[Path]) -> Dict[str, Dict]:
+    """Modelos já concluídos com status 'ok' num JSON anterior (para --resume)."""
+    if path is None or not Path(path).exists():
+        return {}
+    try:
+        prev = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in (prev.get("models") or {}).items()
+            if isinstance(v, dict) and v.get("status") == "ok"}
+
+
 def run(models: Sequence[str], images: List[np.ndarray], prompts: Sequence[str], n: int, warmup: int,
-        device: str, model_factory: Optional[Callable] = None, torch=None) -> Dict:
+        device: str, model_factory: Optional[Callable] = None, torch=None,
+        out_path: Optional[Path] = None, resume: bool = False) -> Dict:
+    """Mede `models` em sequência.
+
+    Se `out_path` é dado, o JSON é regravado atomicamente após CADA modelo
+    (preempção não perde o que já foi medido). Com `resume=True`, modelos já
+    gravados com status 'ok' em `out_path` são reaproveitados sem re-medir
+    (falhas são re-tentadas).
+    """
     if model_factory is None:
         from visionmodels.models import build as _build
         model_factory = lambda k, dev: _build(k, device=dev)  # noqa: E731
@@ -145,7 +196,12 @@ def run(models: Sequence[str], images: List[np.ndarray], prompts: Sequence[str],
         "n": n, "warmup": warmup, "vocab": "coco80", "n_prompts": len(prompts),
         "cold": "encode_text + predict por execução", "warm": "predict com texto em cache",
     }, "models": {}}
+    done = load_previous(out_path) if resume else {}
     for key in models:
+        if key in done:
+            print(f"## latência: {key} — resume: já medido, pulando", flush=True)
+            result["models"][key] = dict(done[key], resumed=True)
+            continue
         print(f"## latência: {key}", flush=True)
         try:
             model = model_factory(key, device)
@@ -159,11 +215,15 @@ def run(models: Sequence[str], images: List[np.ndarray], prompts: Sequence[str],
                  "trace_tail": traceback.format_exc().splitlines()[-6:]}
             print(f"   FALHOU: {r['error']}", flush=True)
         result["models"][key] = r
+        if out_path is not None:
+            atomic_write_json(out_path, result)
         model = None
         if torch is not None and str(device).startswith("cuda") and torch.cuda.is_available():
             import gc
             gc.collect()
             torch.cuda.empty_cache()
+    if out_path is not None:
+        atomic_write_json(out_path, result)
     return result
 
 
@@ -177,16 +237,17 @@ def main() -> None:
     ap.add_argument("--data-root", default="data")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", default="results/phase3_latency/latency_b200.json")
+    ap.add_argument("--resume", action="store_true",
+                    help="reaproveita modelos já gravados com status ok em --out")
     args = ap.parse_args()
 
     import torch
 
     prompts = [COCO80[k] for k in sorted(COCO80)]
     images = load_images(args.n, args.data_root)
-    res = run(args.models, images, prompts, args.n, args.warmup, args.device, torch=torch)
     out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+    run(args.models, images, prompts, args.n, args.warmup, args.device, torch=torch,
+        out_path=out, resume=args.resume)
     print(f"[done] latência -> {out}", flush=True)
 
 

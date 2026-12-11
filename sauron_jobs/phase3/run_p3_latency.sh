@@ -17,6 +17,6 @@ export APE_SRC="$HF_HOME/ape_src/APE-main"
 . .venv/bin/activate
 python -u scripts/run_latency_benchmark.py \
   --models sam3 owlv2_base owlv2_large grounding_dino_base mm_grounding_dino omdet_turbo yolo_world_l yolo_world_s yoloe_l yoloe_s ape grounded_sam2 \
-  --n 200 --warmup 10 \
+  --n 200 --warmup 10 --resume \
   --out results/phase3_latency/latency_b200.json
 echo "=== latência concluida -> results/phase3_latency/latency_b200.json ==="

@@ -28,6 +28,26 @@ def psnr(ref: np.ndarray, deg: np.ndarray) -> float:
     return float(peak_signal_noise_ratio(ref, deg, data_range=255))
 
 
+def summarize_iqa(psnrs, ssims) -> dict:
+    """Médias de resumo de IQA robustas a PSNR = inf.
+
+    PSNR é +inf quando a imagem degradada é idêntica à original (ex.: oclusão sem
+    instância >= 32x32 px -> nada a ocluir). Esses valores são EXCLUÍDOS da média
+    de PSNR e contados em `psnr_inf_count`; SSIM (=1 nesses casos) é mantido.
+    `psnr` é None se nenhum valor finito existir (JSON válido, sem Infinity/NaN).
+    """
+    p = np.asarray(list(psnrs), float)
+    s = np.asarray(list(ssims), float)
+    fin = np.isfinite(p)
+    out = {
+        "psnr": float(p[fin].mean()) if fin.any() else None,
+        "ssim": float(s[np.isfinite(s)].mean()) if np.isfinite(s).any() else None,
+        "n": int(p.size),
+        "psnr_inf_count": int((~fin).sum()),
+    }
+    return out
+
+
 def ssim(ref: np.ndarray, deg: np.ndarray) -> float:
     """SSIM em [−1,1] (full-reference). Maior = melhor."""
     from skimage.metrics import structural_similarity

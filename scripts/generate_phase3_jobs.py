@@ -537,7 +537,7 @@ def render_latency_run(models: List[str], arch: str) -> str:
         ". .venv/bin/activate",
         "python -u scripts/run_latency_benchmark.py \\",
         f"  --models {' '.join(models)} \\",
-        "  --n 200 --warmup 10 \\",
+        "  --n 200 --warmup 10 --resume \\",
         "  --out results/phase3_latency/latency_b200.json",
         'echo "=== latência concluida -> results/phase3_latency/latency_b200.json ==="',
     ]) + "\n"
