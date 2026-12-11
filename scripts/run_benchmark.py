@@ -223,6 +223,11 @@ def compute_condition_metrics(bundle, prompts_cat_ids: List[int], cache_path: Pa
     images = _build_eval_images(bundle, prompts_cat_ids, cache_path, shard_ids)
     out: Dict = {"n_images": len(images)}
 
+    if getattr(bundle, "eval_protocol", "ap") == "trilayer_recall":
+        # Occluded/Separated COCO: GT parcial -> métrica primária = recall@IoU.
+        # (AP abaixo é mantido só como diagnóstico: objetos não listados viram FP.)
+        out["trilayer_recall"] = M.trilayer_recall(images, iou_thr=bundle.iou_eval or 0.75)
+
     box = M.average_precision(images, "box", federated=bundle.federated)
     out["bbox"] = {"mAP": box["AP"], "AP50": box["AP50"], "AP75": box["AP75"]}
 
@@ -280,6 +285,7 @@ def run_benchmark(
     compute_iqa: bool = False,
     device: str = "cuda",
     model_factory: Optional[Callable] = None,
+    skip_metrics: bool = False,
 ) -> Dict:
     out_dir = Path(out_dir)
     if model_factory is None:
@@ -308,7 +314,12 @@ def run_benchmark(
     for cond in conditions:
         meta = run_condition_shard(model, bundle, prompts, cond, out_dir,
                                    shard_idx, num_shards, resume=resume, compute_iqa=compute_iqa)
-        metrics = compute_condition_metrics(bundle, prompts_cat_ids, Path(meta["cache_path"]), shard_ids)
+        if skip_metrics:
+            # shards de um run particionado: AP por shard != AP do dataset; as métricas
+            # finais são recomputadas sem GPU a partir dos caches .jsonl.zst unidos.
+            metrics = {"n_images": len(shard), "metrics_skipped": True}
+        else:
+            metrics = compute_condition_metrics(bundle, prompts_cat_ids, Path(meta["cache_path"]), shard_ids)
         if "iqa" in meta:
             metrics["iqa"] = meta["iqa"]
         metrics["recomputed"] = meta["recomputed"]
@@ -334,6 +345,8 @@ def main() -> None:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--compute-iqa", action="store_true")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--skip-metrics", action="store_true",
+                    help="só grava predições (cache) — métricas recomputadas offline (runs particionados)")
     args = ap.parse_args()
 
     from visionmodels.data import load_dataset
@@ -343,6 +356,7 @@ def main() -> None:
         args.model, bundle, args.conditions, args.out_dir,
         shard_idx=args.shard_idx, num_shards=args.num_shards,
         resume=args.resume, compute_iqa=args.compute_iqa, device=args.device,
+        skip_metrics=args.skip_metrics,
     )
     print(json.dumps(summary["conditions"], indent=2, ensure_ascii=False)[:2000], flush=True)
     print(f"[done] summary -> {summary['summary_path']}", flush=True)

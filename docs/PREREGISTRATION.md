@@ -1,8 +1,20 @@
-# Pré-registro Científico — VisionModels (v1)
+# Pré-registro Científico — VisionModels (v2)
+
+> ## 🔴 Status: `v2 — READY TO FREEZE` — aguarda OK do Gestor para congelar antes do 1º job da Fase 3
+>
+> | Item | Valor |
+> |---|---|
+> | Versão | **v2** (2026-12-10) — substitui o `v1 — DRAFT` |
+> | Commit de referência do código | `HEAD` de `main` que contém este arquivo (kit Fase 3 + loader Tri-Layer `.pkl`) |
+> | Pré-condições verificadas | **12/12** checkpoints = **9/9** famílias validados na B200 `sm_100` (§3.1) · **4/4** datasets no Sauron com contagens reais (§4.1) |
+> | Jobs da Fase 3 submetidos | **nenhum** (kit gerado em `sauron_jobs/phase3/`, **não** submetido) |
+> | Decisões pendentes do Gestor | §9 (custo SAM 3 em COCO, condições Tri-Layer, negativas LVIS) |
+> | Assinatura do Gestor | ☐ `________________________`  Data: `____/____/2026` |
+>
+> Ao assinar, o status passa a `v2 — FROZEN` e qualquer mudança em §1–§6 vira **emenda datada** (§8).
 
 **Projeto:** VisionModels — Robustez e Confiabilidade de OVOD/OVIS sob Degradação Realista de Captura
 **Documento-mãe:** `docs/PLANO_PESQUISA_A1.md` (v3, aprovado pelo Gestor 2026-12-07)
-**Status:** `v1 — DRAFT` (deve ser fechado e aprovado **antes da Fase 3**; `handoff/PROTOCOL.md` → Regras Específicas).
 **Objetivo deste documento:** congelar, de forma objetiva e verificável, todas as decisões de desenho experimental **antes** de observar a matriz completa de resultados, de modo que a análise estatística seja **confirmatória** (e não exploratória *a posteriori*). Alterações após o fechamento exigem emenda datada e justificada (§8).
 
 ---
@@ -35,13 +47,54 @@
 - **Exclusões pré-registradas:** Grounding DINO 1.5 Edge (API-only); Florence-2 e GLEE ficam como **reserva** (ampliação exige aprovação 🔴 do Gestor **após** a 1ª leva). Florence-2 não entra no núcleo por não ter score calibrado nativo (tokens autorregressivos).
 - **Gate 0 (Fase 0):** modelos marcados `verify_phase0` em `models.yaml` devem carregar de `HF_HOME` e passar no smoke; falha → aciona plano B documentado, sem troca silenciosa.
 
+### 3.1 Validação na B200 (Gate 0 fechado — 12/12 checkpoints, 9/9 famílias)
+
+Hardware: NVIDIA B200 MIG `3g.90gb` (Blackwell `sm_100`), `torch 2.13.0+cu130`, `transformers 5.27.0`, `ultralytics 8.4.230`, BF16 + `inference_mode`. s/img = 1 imagem COCO (`000000000139.jpg`), batch 1, poucos prompts (smoke); SAM 3 também no piloto (LVIS federado, ~15 conceitos/img).
+
+| Família | Checkpoint (`models.yaml`) | Job | s/img | VRAM pico |
+|---|---|---|---|---|
+| SAM 3 | `sam3` (`facebook/sam3`) | #5557 / piloto #5708 | 0,337 (smoke) · 1,95 (piloto, ~15 conceitos) | 3,9 GB |
+| OWLv2 | `owlv2_base` | #5557 | 0,075 | 0,8 GB |
+| OWLv2 | `owlv2_large` | #5557 | 0,259 | 2,0 GB |
+| Grounding DINO | `grounding_dino_base` | #5557 / #5715 | 0,250 (piloto 0,20–0,36) | 1,7 GB |
+| MM-Grounding-DINO | `mm_grounding_dino` (`..._large_all`) | smoke B1 | 0,321 | 7,0 GB |
+| OmDet-Turbo | `omdet_turbo` | #5557 | 0,109 | 0,6 GB |
+| YOLO-World v2 | `yolo_world_l` / `yolo_world_s` | smoke B1 | 0,013 / 0,011 | 0,27 / 0,11 GB |
+| YOLOE (seg) | `yoloe_l` / `yoloe_s` | smoke B1 | 0,100 / 0,098 | 0,26 / 0,14 GB |
+| APE | `ape` (APE-L_D, detectron2 `sm_100`) | smoke APE | 0,475 | 15,1 GB |
+| Grounded-SAM 2 | `grounded_sam2` (MM-G-DINO + `sam2.1-hiera-large`) | smoke B1 | 0,692 | 7,9 GB |
+
+**Correções de protocolo já incorporadas (antes de qualquer resultado da Fase 3):**
+- **G-DINO (`98fff48`):** em `transformers 5.x` cada classe vai isolada (`text=[[...]]`, fallback para caption `" . "`); `text_threshold = max(0,25, conf)` (padrão oficial) e `threshold` = limiar de cache (0,01); casamento frase→categoria com prioridade para correspondência exata. Valores de `text_threshold` muito baixos fundiam frases e quebravam o casamento com as categorias.
+- **Protocolo federado por imagem (`091afaf`):** em LVIS cada imagem é consultada só com `pos ∪ neg` (~15 classes), não com as 1203 — o índice do prompt local é mapeado de volta ao `category_id` real (`cat_id_space = dataset`).
+- **Compat. `transformers 5.x`** (`e022316`, `e9b66b9`): `post_process_grounded_object_detection`, `threshold=`, tensores CUDA → NumPy (`to_numpy`).
+
 ## 4. Datasets e protocolo de consulta — fechados
 
 4 datasets núcleo: **LVIS v1 minival (federado)**, **COCO val2017**, **Occluded COCO**, **Separated COCO**. COCO-O é **opcional sob gate 🔴**. Detalhes em `configs/benchmark.yaml`.
 
 **Protocolo LVIS federado (crítico):** para cada imagem avalia-se o conjunto **`pos ∪ K neg`** — todas as categorias positivas anotadas na imagem mais **K = 12** categorias negativas amostradas deterministicamente (seed-mestre) do vocabulário (faixa pré-registrada 10–15). Isso evita > 200 M *forward passes* em modelos *per-concept* (SAM 3/APE) e torna a métrica de presença/ausência bem-definida. A amostragem de negativas é **fixada por seed** e idêntica entre modelos.
 
-**Escala:** LVIS minival 5k (preferencial). Redução para 2k estratificado é a **única** flexibilização permitida, decidida **após o smoke** por custo de GPU e registrada como emenda (§8) — nunca em função de resultados.
+### 4.1 Contagens reais no Sauron (verificadas em 2026-12-10, `~/workspace/VisionModels/data`)
+
+| Dataset | Arquivo | Imagens | Anotações / objetos | Classes | Métrica primária |
+|---|---|---|---|---|---|
+| COCO val2017 | `coco/annotations/instances_val2017.json` + `coco/val2017/` | **5 000** | **36 781** | 80 | AP (exaustivo, 80 classes) |
+| LVIS v1 minival (federado) | `lvis/lvis_v1_minival_val2017.json` | **4 809** | **50 672** | 1 203 | AP federado (`pos ∪ neg`) + AP_r/c/f |
+| Occluded COCO | `trilayer/occluded_coco.pkl` | **2 265** | **5 550** objetos | 79 | recall@IoU 0,75 |
+| Separated COCO | `trilayer/separated_coco.pkl` | **1 988** | **3 522** objetos | 77 | recall@IoU 0,75 |
+
+Todas as imagens vêm de COCO val2017 (0 faltantes). Pico de disco do projeto: 2,0 GB de dados.
+
+### 4.2 Protocolo Tri-Layer (Occluded / Separated COCO) — congelado
+- **Formato real dos `.pkl`:** `list` de registros `[file_name, class_name, aux_int, bbox, RLE]`; `bbox` é **xywh** no Occluded e **xyxy** no Separated (como no `CocoOccludedSeparatedMetric` do mmdet; verificado nos dados); RLE = máscara visível. `class_name` → `category_id` COCO via `instances_val2017.json` (fallback: tabela COCO-80).
+- **GT parcial:** só os objetos oclusos/separados estão listados ⇒ AP **não** é a métrica primária (objetos não listados viram FP). Primária: **recall por objeto** — GT recuperado se há detecção da mesma classe com `score ≥ 0,3` e `IoU ≥ 0,75` (caixa; e máscara, para modelos com máscara). AP é reportado só como diagnóstico.
+- **Vocabulário de consulta:** as 80 classes COCO (como um detector fechado do mmdet), nunca só as classes presentes (evita vocabulário-oráculo).
+- **Condições:** só `clean` por padrão (é o eixo de oclusão **real**); cruzar com Trilha A/B é decisão do Gestor (§9).
+
+### 4.3 Escala
+
+**Escala:** LVIS minival 5k (preferencial; 4 809 imagens efetivas com GT em val2017). Redução para 2k estratificado é a **única** flexibilização permitida, decidida **após o smoke** por custo de GPU e registrada como emenda (§8) — nunca em função de resultados.
 
 ## 5. Protocolo de degradação — especificação exata
 
@@ -67,7 +120,7 @@ Todas as degradações são **determinísticas** por `seed = blake2b(master | im
 - **Segmentação:** `mask-AP`, `Boundary-AP`/Boundary-IoU; **`mask → tight bbox`** para comparação 1:1 com detectores puros.
 - **Robustez:** `mPC`, `rPC`, curvas AP×severidade, Kendall-τ de ranking.
 - **Confiabilidade:** `AUROC`/`AUPRC` (presença vs. ausência, score máximo da consulta); `D-ECE` (Küppers et al., CVPRW'20) para detecção/segmentação + `ECE` binário no nível de consulta; `t*` por **k-fold aninhado** com IC bootstrap.
-- **Custo:** latência fria (re-encode de texto/consulta) vs. quente, p50/p95; FLOPs/VRAM.
+- **Custo:** latência fria (re-encode de texto/consulta) vs. quente, p50/p95; FLOPs/VRAM. Protocolo fixo (`scripts/run_latency_benchmark.py`): vocabulário COCO-80, `n = 200` imagens COCO estratificadas (seed-mestre), batch 1, **warm-up = 10** descartado, *process-cold* (1ª chamada pós-`load`) registrado à parte; **fria** = `encode_text + predict` por execução, **quente** = `predict` com texto em cache, intercaladas; `cuda.synchronize` em cada medida; VRAM pico = `max_memory_allocated`. B200 MIG `3g.90gb` agora; V100 32 GB (`sm_70`, FP16/FP32) com o mesmo script quando disponível.
 - **Secundária (apêndice):** top-1 `Acc@0.5/0.75` para continuidade com o piloto.
 
 ### 6.2 Famílias de testes (pré-registradas; correção dentro de cada família)
@@ -83,9 +136,20 @@ Cada hipótese H1–H5 mapeia a uma família e a um conjunto de comparações **
 - Gerador de degradação versionado; manifestos de seed liberados; sem hospedar pixels.
 - Código, configs e manifestos no repositório; checkpoints/caches espelhados em HF privado com SHA256.
 
+### 7.1 Execução da Fase 3 (kit `sauron_jobs/phase3/`, gerado por `scripts/generate_phase3_jobs.py`)
+- **Matriz:** 37 condições (1 limpa + 6 eixos × 5 severidades + 2 famílias × 3 tiers) em LVIS e COCO; Tri-Layer em `clean`. Modelos per-concept (SAM 3, APE) usam o subset COCO estratificado de **2 000** imagens (`benchmark.yaml`).
+- **Jobs:** todos `ephemeral: true` (sem cota, preemptáveis), `vram: 20`, `memory: 32g`, `max_time: 4h`; modelos rápidos (YOLO-World, YOLOE, OWLv2-base, OmDet-Turbo) em 1 job inteiro; demais em shards `--shard-idx/--num-shards` (`--skip-metrics`: métricas finais recomputadas sem GPU dos caches unidos). Resume por (modelo, dataset, condição, shard).
+- **Ordem:** smoke curto (30 min, Regra 8) → latência B200 → rápidos → particionados. Estimativa e lista completa em `sauron_jobs/phase3/MANIFEST.md`.
+
 ## 8. Controle de emendas
 Qualquer alteração a §1–§6 após o fechamento é registrada aqui como **emenda datada** com (a) motivo, (b) se ocorreu antes/depois de ver resultados, (c) impacto nas hipóteses. A redução LVIS 5k→2k (§4) é a única flexibilização pré-autorizada, condicionada a custo (não a resultados).
 
 | Data | Emenda | Antes de ver resultados? | Justificativa |
 |---|---|---|---|
-| — | (nenhuma) | — | — |
+| 2026-12-10 | **v1 → v2 (pré-congelamento):** contagens reais dos 4 datasets (Separated COCO = 3 522 objetos, não 3 144); protocolo Tri-Layer por recall@IoU 0,75 (GT parcial) com vocabulário COCO-80; formato real dos `.pkl` (xywh/xyxy); Gate 0 fechado (12/12 checkpoints na B200); fixes G-DINO `98fff48` e federado por imagem `091afaf`; protocolo de latência fixado; plano de execução da Fase 3 | **Sim** — nenhum job da Fase 3 executado; só piloto exploratório (n = 200, Fase 2) | Alinhar o pré-registro aos dados e ao código reais antes do congelamento; nenhuma hipótese (§2) alterada |
+
+## 9. Decisões pendentes do Gestor (🔴, antes do congelamento)
+
+1. **Custo do SAM 3 em COCO (80 conceitos/img).** Estimativa grosseira do kit: ≈ 325 GPU-h só para SAM 3 (≈ 214 h no subset COCO de 2 000 imgs × 37 condições, ≈ 99 h em LVIS), de ≈ 623 GPU-h no total. Opções: (a) manter (jobs efêmeros, sem cota); (b) reduzir o subset COCO per-concept (ex.: 1 000); (c) em COCO, consultar `pos ∪ K neg` também para modelos per-concept (muda a métrica de COCO para federada nesses modelos). Recomendação: decidir após o smoke medir o s/img real com 80 conceitos.
+2. **Condições no Tri-Layer:** só `clean` (padrão) vs. `clean` + subconjunto da Trilha A/B (oclusão × degradação).
+3. **Negativas LVIS:** `scripts/fetch_datasets.py` substitui as `neg_category_ids` oficiais (verificadas como ausentes) por K = 12 amostradas de categorias não verificadas, e não exclui as positivas do sorteio. Uma categoria sorteada pode estar presente sem anotação (FP espúrio). Opções: (a) manter, documentando como limitação; (b) amostrar as K negativas **dentro** das `neg_category_ids` oficiais (preferível; exige regerar o JSON antes da Fase 3).

@@ -1,0 +1,10 @@
+# Gerado por scripts/generate_phase3_jobs.py — NÃO editar à mão.
+name: vm-p3-ape-s11of14
+image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-devel
+gpus: 1
+vram: 20
+memory: 32g
+max_time: 4h
+ephemeral: true   # GPU ociosa, sem gastar cota; preemptável -> --resume obrigatório
+workspace: VisionModels
+script: wrap_p3_ape_s11of14.sh   # relativo a sauron_jobs/phase3/

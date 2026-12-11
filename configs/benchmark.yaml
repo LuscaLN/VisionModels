@@ -34,12 +34,23 @@ datasets:
     tasks: [bbox, mask]
   occluded_coco:
     name: "Occluded COCO (Tri-Layer, BMVC'22)"
-    n_objects: 5550
+    ann: "trilayer/occluded_coco.pkl"   # [file, class, aux, bbox XYWH, RLE visível]
+    n_objects: 5550                     # verificado no Sauron 2026-12-10
+    n_images: 2265
+    n_classes: 79
+    metric: recall                      # GT parcial: recall@IoU (mmdet CocoOccludedSeparatedMetric)
     iou_eval: 0.75
+    score_thr: 0.3
     tasks: [bbox, mask]
   separated_coco:
     name: "Separated COCO (Tri-Layer, BMVC'22)"
-    n_objects: 3144
+    ann: "trilayer/separated_coco.pkl"  # [file, class, aux, bbox XYXY, RLE visível]
+    n_objects: 3522                     # verificado no Sauron 2026-12-10 (v1 dizia 3144)
+    n_images: 1988
+    n_classes: 77
+    metric: recall
+    iou_eval: 0.75
+    score_thr: 0.3
     tasks: [bbox, mask]
   coco_o:
     name: "COCO-O (ICCV'23) — shift natural"

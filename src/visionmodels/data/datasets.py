@@ -8,6 +8,7 @@ o conjunto de consultas da imagem (`pos ∪ neg`). A amostragem com `--max-image
 from __future__ import annotations
 
 import json
+import pickle
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +49,10 @@ class DatasetBundle:
     has_masks: bool
     federated: bool = False
     freq_by_cat: Optional[Dict[int, str]] = None  # LVIS: cat -> 'r'|'c'|'f'
+    # "ap" (GT exaustivo/federado) | "trilayer_recall" (GT parcial: só os objetos
+    # oclusos/separados listados -> métrica primária = recall@IoU, não AP).
+    eval_protocol: str = "ap"
+    iou_eval: Optional[float] = None
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -129,6 +134,139 @@ def _load_coco_instances(
             id_to_name=id_to_name,
         ))
     return DatasetBundle(json_path.stem, samples, id_to_name, has_masks=want_masks, federated=not exhaustive)
+
+
+# --------------------------------------------------------------------------
+# Tri-Layer (Occluded / Separated COCO, BMVC'22) — arquivos .pkl oficiais
+# --------------------------------------------------------------------------
+# Esquema real (inspecionado no Sauron em 2026-12-10): `list` de registros
+#   [file_name: str, class_name: str, aux: int, bbox: list[4], rle: dict]
+#   - file_name : '000000569059.jpg' (imagem de COCO val2017; image_id = int(stem))
+#   - class_name: nome COCO ('person', 'car', ...) — NÃO há category_id no .pkl
+#   - aux       : inteiro 0..50 sem semântica documentada (mantido só em meta)
+#   - bbox      : occluded_coco = xywh ; separated_coco = xyxy (como no
+#                 CocoOccludedSeparatedMetric do mmdet; verificado: 0 caixas
+#                 xywh estouram a largura no occluded, 1760/3522 estourariam no
+#                 separated se lidas como xywh)
+#   - rle       : {'size': [h, w], 'counts': bytes} (máscara VISÍVEL da instância)
+# occluded_coco: 5550 objetos / 2265 imgs / 79 classes;
+# separated_coco: 3522 objetos / 1988 imgs / 77 classes.
+TRILAYER_BBOX_FORMAT = {"occluded_coco": "xywh", "separated_coco": "xyxy"}
+TRILAYER_IOU_EVAL = 0.75
+TRILAYER_SCORE_THR = 0.3
+
+# Tabela padrão das 80 classes COCO (id oficial -> nome), usada se
+# instances_val2017.json não estiver disponível.
+COCO80: Dict[int, str] = {
+    1: "person", 2: "bicycle", 3: "car", 4: "motorcycle", 5: "airplane", 6: "bus", 7: "train",
+    8: "truck", 9: "boat", 10: "traffic light", 11: "fire hydrant", 13: "stop sign",
+    14: "parking meter", 15: "bench", 16: "bird", 17: "cat", 18: "dog", 19: "horse", 20: "sheep",
+    21: "cow", 22: "elephant", 23: "bear", 24: "zebra", 25: "giraffe", 27: "backpack",
+    28: "umbrella", 31: "handbag", 32: "tie", 33: "suitcase", 34: "frisbee", 35: "skis",
+    36: "snowboard", 37: "sports ball", 38: "kite", 39: "baseball bat", 40: "baseball glove",
+    41: "skateboard", 42: "surfboard", 43: "tennis racket", 44: "bottle", 46: "wine glass",
+    47: "cup", 48: "fork", 49: "knife", 50: "spoon", 51: "bowl", 52: "banana", 53: "apple",
+    54: "sandwich", 55: "orange", 56: "broccoli", 57: "carrot", 58: "hot dog", 59: "pizza",
+    60: "donut", 61: "cake", 62: "chair", 63: "couch", 64: "potted plant", 65: "bed",
+    67: "dining table", 70: "toilet", 72: "tv", 73: "laptop", 74: "mouse", 75: "remote",
+    76: "keyboard", 77: "cell phone", 78: "microwave", 79: "oven", 80: "toaster", 81: "sink",
+    82: "refrigerator", 84: "book", 85: "clock", 86: "vase", 87: "scissors", 88: "teddy bear",
+    89: "hair drier", 90: "toothbrush",
+}
+
+
+def coco_categories(coco_json: Optional[Path] = None) -> Dict[int, str]:
+    """id->nome das 80 classes COCO: do instances_val2017.json se existir, senão COCO80."""
+    if coco_json is not None and Path(coco_json).exists():
+        with open(coco_json, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {int(c["id"]): c["name"] for c in data["categories"]}
+    return dict(COCO80)
+
+
+def _image_id_from_name(file_name: str) -> int:
+    return int(Path(file_name).stem)
+
+
+def _load_trilayer_pkl(
+    pkl_path: Path,
+    images_dir: Path,
+    want_masks: bool,
+    bbox_format: str,
+    id_to_name: Dict[int, str],
+) -> DatasetBundle:
+    if bbox_format not in ("xywh", "xyxy"):
+        raise ValueError(f"bbox_format inválido: {bbox_format!r}")
+    with open(pkl_path, "rb") as f:
+        records = pickle.load(f)
+    if not isinstance(records, (list, tuple)):
+        raise TypeError(f"{pkl_path}: esperado list de registros, veio {type(records).__name__}")
+    name_to_id = {n: i for i, n in id_to_name.items()}
+
+    by_img: Dict[str, list] = defaultdict(list)
+    for rec in records:
+        if len(rec) < 5:
+            raise ValueError(f"{pkl_path}: registro com {len(rec)} campos (esperado 5): {rec!r:.200}")
+        by_img[str(rec[0])].append(rec)
+
+    samples: List[ImageSample] = []
+    for file_name, recs in by_img.items():
+        boxes, cats, rles = [], [], []
+        h = w = 0
+        for rec in recs:
+            _fn, cls_name, _aux, bbox, rle = rec[:5]
+            if cls_name not in name_to_id:
+                raise KeyError(f"{pkl_path}: classe {cls_name!r} fora do vocabulário COCO")
+            size = rle.get("size") if isinstance(rle, dict) else None
+            if size:
+                h, w = int(size[0]), int(size[1])
+            b = [float(v) for v in bbox]
+            boxes.append(_bbox_xywh_to_xyxy(b) if bbox_format == "xywh" else b)
+            cats.append(name_to_id[cls_name])
+            if want_masks:
+                rles.append(_seg_to_rle(rle, h, w))
+        present = set(cats)
+        samples.append(ImageSample(
+            image_id=_image_id_from_name(file_name),
+            path=str(images_dir / file_name),
+            width=w,
+            height=h,
+            gt_boxes_xyxy=np.asarray(boxes, np.float32).reshape(-1, 4),
+            gt_category_ids=np.asarray(cats, np.int64),
+            gt_masks_rle=(rles if want_masks else None),
+            pos_category_ids=present,
+            neg_category_ids=set(),
+            id_to_name=id_to_name,
+        ))
+    return DatasetBundle(
+        pkl_path.stem, samples, id_to_name, has_masks=want_masks, federated=False,
+        eval_protocol="trilayer_recall", iou_eval=TRILAYER_IOU_EVAL,
+    )
+
+
+def _resolve_trilayer(
+    name: str,
+    root: Path,
+    imgs: Path,
+    want_masks: bool,
+    path: Optional[Path],
+) -> DatasetBundle:
+    """.pkl oficial (preferido) ou .json COCO-format (fallback)."""
+    tri = root / "trilayer"
+    if path is None:
+        pkl, js = tri / f"{name}.pkl", tri / f"{name}.json"
+        path = pkl if pkl.exists() else (js if js.exists() else pkl)
+    if path.suffix == ".pkl":
+        cats = coco_categories(root / "coco" / "annotations" / "instances_val2017.json")
+        return _load_trilayer_pkl(path, imgs, want_masks, TRILAYER_BBOX_FORMAT[name], cats)
+    bundle = _load_coco_instances(path, imgs, want_masks, exhaustive=False)
+    # GT parcial também no fallback json: vocabulário COCO completo + recall@IoU.
+    for s in bundle.samples:
+        s.neg_category_ids = set()
+    bundle.federated = False
+    bundle.eval_protocol = "trilayer_recall"
+    bundle.iou_eval = TRILAYER_IOU_EVAL
+    return bundle
 
 
 # --------------------------------------------------------------------------
@@ -228,7 +366,7 @@ def load_dataset(
     max_images: Optional[int] = None,
     want_masks: bool = True,
     seed: int = MASTER_SEED,
-    json_path: Optional[str | Path] = None,
+    json_path: Optional[str | Path] = None,  # caminho da anotação (.json ou .pkl p/ Tri-Layer)
     images_dir: Optional[str | Path] = None,
 ) -> DatasetBundle:
     """Carrega um dataset suportado com amostragem estratificada determinística."""
@@ -243,12 +381,8 @@ def load_dataset(
     elif name == "lvis_minival_federated":
         jp = Path(json_path) if json_path else root / "lvis" / "lvis_v1_minival_val2017.json"
         bundle = _load_lvis_federated(jp, imgs, want_masks)
-    elif name == "occluded_coco":
-        jp = Path(json_path) if json_path else root / "trilayer" / "occluded_coco.json"
-        bundle = _load_coco_instances(jp, imgs, want_masks, exhaustive=False)
-    else:  # separated_coco
-        jp = Path(json_path) if json_path else root / "trilayer" / "separated_coco.json"
-        bundle = _load_coco_instances(jp, imgs, want_masks, exhaustive=False)
+    else:  # occluded_coco | separated_coco (.pkl oficial; fallback .json)
+        bundle = _resolve_trilayer(name, root, imgs, want_masks, Path(json_path) if json_path else None)
 
     bundle.name = name
     bundle.samples = _stratified_sample(bundle.samples, max_images, seed)

@@ -354,3 +354,39 @@ def top1_accuracy(images: List[Dict], iou_thr: float = 0.5) -> float:
         if ious.max(initial=0.0) >= iou_thr:
             correct += 1
     return correct / total if total else float("nan")
+
+
+def trilayer_recall(images: List[Dict], iou_thr: float = 0.75, score_thr: float = 0.3) -> Dict:
+    """Recall por objeto do protocolo Occluded/Separated COCO (Zhan et al., BMVC'22).
+
+    O GT é PARCIAL (só os objetos oclusos/separados listados), então AP não é
+    definido: um GT conta como recuperado se existe uma detecção da MESMA classe
+    com score >= `score_thr` e IoU >= `iou_thr` (caixa; e máscara, se houver).
+    Igual ao `CocoOccludedSeparatedMetric` do mmdet (iou 0.75, score 0.3).
+    """
+    n_obj, hit_box, hit_mask, n_mask = 0, 0, 0, 0
+    for im in images:
+        gcats = np.asarray(im["gt_cats"])
+        gboxes = np.asarray(im["gt_boxes"], float).reshape(-1, 4)
+        dcats = np.asarray(im["dt_cats"])
+        dscores = np.asarray(im["dt_scores"], float)
+        dboxes = np.asarray(im["dt_boxes"], float).reshape(-1, 4)
+        keep = dscores >= score_thr
+        gmasks = im.get("gt_masks")
+        dmasks = im.get("dt_masks")
+        for g in range(len(gcats)):
+            n_obj += 1
+            sel = np.where(keep & (dcats == gcats[g]))[0]
+            if sel.size and box_iou_matrix(dboxes[sel], gboxes[g:g + 1]).max() >= iou_thr:
+                hit_box += 1
+            if gmasks is not None and dmasks is not None:
+                n_mask += 1
+                if sel.size and max(mask_iou(dmasks[i], gmasks[g]) for i in sel) >= iou_thr:
+                    hit_mask += 1
+    return {
+        "n_objects": n_obj,
+        "iou_thr": iou_thr,
+        "score_thr": score_thr,
+        "recall_box": hit_box / n_obj if n_obj else float("nan"),
+        "recall_mask": (hit_mask / n_mask) if n_mask else None,
+    }
