@@ -4,9 +4,9 @@
 set -euo pipefail
 SHARD_IDX="${1:-0}"
 NUM_SHARDS="${2:-1}"
-# shards de run particionado: métricas finais offline a partir dos caches unidos
-SKIP_METRICS=""
-[ "$NUM_SHARDS" -gt 1 ] && SKIP_METRICS="--skip-metrics"
+# produção (pré-registro §7): só inferência na GPU; métricas recomputadas offline,
+# sem GPU, a partir dos caches .jsonl.zst (evita minutos de B200 e OOM de RAM, job #5828)
+SKIP_METRICS="--skip-metrics"
 echo "=== VisionModels · Fase 3 · p3_omdet_turbo · shard $SHARD_IDX/$NUM_SHARDS · $(date -u +%FT%TZ) ==="
 
 # .env -> ambiente (HF_TOKEN p/ repos gated, ex.: SAM 3); nunca impresso

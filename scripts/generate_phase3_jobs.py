@@ -215,7 +215,7 @@ def plan_jobs(models_cfg: dict, bench_cfg: dict, target_hours: float, max_shards
                 id=jid, model=model, shard_idx=i, num_shards=n_shards,
                 datasets=list(plan), est_hours=est / n_shards,
                 max_images=plan, conditions=conds,
-                skip_metrics=n_shards > 1, run_id=f"p3_{model}",
+                skip_metrics=True, run_id=f"p3_{model}",
             ))
     return jobs
 
@@ -244,7 +244,7 @@ def plan_ablation_jobs(models_cfg: dict, bench_cfg: dict, target_hours: float,
                 id=jid, model=model, shard_idx=i, num_shards=n_shards,
                 datasets=list(plan), est_hours=est / n_shards,
                 max_images=plan, conditions=conds,
-                skip_metrics=n_shards > 1, run_id=base, run_tag=ABLATION_TAG,
+                skip_metrics=True, run_id=base, run_tag=ABLATION_TAG,
             ))
     return jobs
 
@@ -328,9 +328,20 @@ def render_run(job: Job, arch: str) -> str:
         "set -euo pipefail",
         'SHARD_IDX="${1:-0}"',
         f'NUM_SHARDS="${{2:-{job.num_shards}}}"',
-        "# shards de run particionado: métricas finais offline a partir dos caches unidos",
-        'SKIP_METRICS=""',
-        '[ "$NUM_SHARDS" -gt 1 ] && SKIP_METRICS="--skip-metrics"',
+    ]
+    if job.skip_metrics:
+        lines += [
+            "# produção (pré-registro §7): só inferência na GPU; métricas recomputadas offline,",
+            "# sem GPU, a partir dos caches .jsonl.zst (evita minutos de B200 e OOM de RAM, job #5828)",
+            'SKIP_METRICS="--skip-metrics"',
+        ]
+    else:
+        lines += [
+            "# shards de run particionado: métricas finais offline a partir dos caches unidos",
+            'SKIP_METRICS=""',
+            '[ "$NUM_SHARDS" -gt 1 ] && SKIP_METRICS="--skip-metrics"',
+        ]
+    lines += [
         f'echo "=== VisionModels · Fase 3 · {job.run_id} · shard $SHARD_IDX/$NUM_SHARDS · $(date -u +%FT%TZ) ==="',
         "",
         "# .env -> ambiente (HF_TOKEN p/ repos gated, ex.: SAM 3); nunca impresso",
@@ -475,7 +486,8 @@ def render_manifest(jobs: List[Job], smoke: Job, conds: List[str], latency_model
         + ", ".join(f"`{m}`" for m in order if m not in FAST_MODELS) + ".",
         f"6. Bloco de ablação (`p3_<modelo>_{ABLATION_TAG}*`), mesma ordem de modelos.",
         "7. Ao fim de cada modelo: métricas finais offline (sem GPU) a partir dos caches unidos dos shards",
-        "   (`--skip-metrics` nos jobs particionados), export HF privado + máquina local, limpeza (`< 100 GB`).",
+        "   (`--skip-metrics` em TODOS os jobs de produção; só o smoke calcula métricas na GPU),",
+        "   export HF privado + máquina local, limpeza (`< 100 GB`).",
         "",
         "## Jobs por modelo e estimativa de GPU-h",
         "",

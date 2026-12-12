@@ -58,6 +58,31 @@ def test_plan_grouping_and_sharding():
     assert sam3.conditions["occluded_coco"] == ["clean"]
 
 
+def test_production_jobs_skip_metrics_smoke_does_not(tmp_path):
+    """Pré-registro §7 + OOM do job #5828: TODO job de produção (inclusive 1 shard, ex.: yoloe_s)
+    roda --skip-metrics; só o smoke calcula métricas na GPU."""
+    models, bench = _cfgs()
+    jobs = gen.plan_jobs(models, bench, 3.0, 16)
+    abl = gen.plan_ablation_jobs(models, bench, 3.0)
+    assert all(j.skip_metrics for j in jobs + abl)
+    assert any(j.num_shards == 1 for j in jobs)              # inclui os FAST_MODELS
+    smoke = gen.smoke_job(["yolo_world_s", "sam3"])
+    assert not smoke.skip_metrics
+    gen.write_kit(tmp_path, jobs, smoke, gen.build_conditions(bench), list(models["models"]), "10.0",
+                  abl_jobs=abl)
+    for p in tmp_path.glob("run_*.sh"):
+        if p.name == "run_p3_latency.sh":
+            continue
+        txt = p.read_text(encoding="utf-8")
+        assert '--out-dir "$OUT" $SKIP_METRICS' in txt
+        if p.name == "run_p3_smoke.sh":
+            assert 'SKIP_METRICS=""' in txt and '[ "$NUM_SHARDS" -gt 1 ]' in txt
+        else:
+            assert '\nSKIP_METRICS="--skip-metrics"\n' in txt and '[ "$NUM_SHARDS" -gt 1 ]' not in txt
+    for m in ("yoloe_s", "yoloe_l"):
+        assert 'SKIP_METRICS="--skip-metrics"' in (tmp_path / f"run_p3_{m}.sh").read_text(encoding="utf-8")
+
+
 def test_write_kit_files(tmp_path):
     models, bench = _cfgs()
     jobs = gen.plan_jobs(models, bench, 3.0, 4, ["clean"], only=["yolo_world_s", "sam3"])

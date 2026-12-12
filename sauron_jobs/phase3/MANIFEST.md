@@ -43,7 +43,8 @@ decisão do Gestor #3). Métrica primária Tri-Layer: recall@IoU 0,75 (score ≥
 5. Modelos particionados (shards em paralelo, sem cota): `grounding_dino_base`, `owlv2_large`, `mm_grounding_dino`, `ape`, `grounded_sam2`, `sam3`.
 6. Bloco de ablação (`p3_<modelo>_abl*`), mesma ordem de modelos.
 7. Ao fim de cada modelo: métricas finais offline (sem GPU) a partir dos caches unidos dos shards
-   (`--skip-metrics` nos jobs particionados), export HF privado + máquina local, limpeza (`< 100 GB`).
+   (`--skip-metrics` em TODOS os jobs de produção; só o smoke calcula métricas na GPU),
+   export HF privado + máquina local, limpeza (`< 100 GB`).
 
 ## Jobs por modelo e estimativa de GPU-h
 

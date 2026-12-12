@@ -4,9 +4,15 @@ Formato de dataset (lista de dicts, um por imagem):
     {
       "image_id": hashável,
       "gt_boxes": (G,4) xyxy, "gt_cats": (G,),
-      "gt_masks": [bool HxW]*G        # opcional (segmentação)
+      "gt_masks": [bool HxW | RLE]*G  # opcional (segmentação)
       "dt_boxes": (D,4) xyxy, "dt_scores": (D,), "dt_cats": (D,),
-      "dt_masks": [bool HxW]*D        # opcional
+      "dt_masks": [bool HxW | RLE]*D  # opcional
+
+Máscaras podem ser `np.ndarray` bool HxW OU dicts RLE COCO `{"size": [h, w],
+"counts": str|bytes}`. RLE é decodificado SOB DEMANDA (só o par imagem×categoria
+em avaliação) e descartado em seguida — avaliar milhares de imagens com ~100
+máscaras cada nunca materializa todas as máscaras bool na RAM. Resultados são
+bit-idênticos entre as duas representações.
       "pos_cats": set, "neg_cats": set   # opcional — federação LVIS
     }
 
@@ -30,6 +36,37 @@ _REC_THRS = np.linspace(0.0, 1.0, 101)
 
 
 # --------------------------------------------------------------------------
+# Máscaras: ndarray bool OU RLE COCO (decodificação sob demanda)
+# --------------------------------------------------------------------------
+def _is_rle(m) -> bool:
+    return isinstance(m, dict) and "counts" in m and "size" in m
+
+
+def _rle_compressed(m: dict) -> dict:
+    """RLE no formato aceito pelo pycocotools (counts bytes comprimido)."""
+    from pycocotools import mask as mu
+
+    h, w = int(m["size"][0]), int(m["size"][1])
+    c = m["counts"]
+    if isinstance(c, list):  # RLE não comprimido
+        return mu.frPyObjects({"size": [h, w], "counts": c}, h, w)
+    return {"size": [h, w], "counts": c.encode("ascii") if isinstance(c, str) else c}
+
+
+def _to_mask(m) -> np.ndarray:
+    """ndarray -> bool (sem cópia se já for bool); RLE dict -> bool decodificado."""
+    if _is_rle(m):
+        from pycocotools import mask as mu
+
+        return mu.decode(_rle_compressed(m)).astype(bool)
+    return np.asarray(m, dtype=bool)
+
+
+def _to_masks(masks):
+    return None if masks is None else [_to_mask(m) for m in masks]
+
+
+# --------------------------------------------------------------------------
 # Matrizes de similaridade
 # --------------------------------------------------------------------------
 def box_iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -50,6 +87,7 @@ def box_iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def mask_iou_matrix(masks_a: Sequence[np.ndarray], masks_b: Sequence[np.ndarray]) -> np.ndarray:
+    masks_a, masks_b = _to_masks(masks_a), _to_masks(masks_b)
     out = np.zeros((len(masks_a), len(masks_b)))
     for i, ma in enumerate(masks_a):
         for j, mb in enumerate(masks_b):
@@ -59,6 +97,7 @@ def mask_iou_matrix(masks_a: Sequence[np.ndarray], masks_b: Sequence[np.ndarray]
 
 def boundary_sim_matrix(masks_a: Sequence[np.ndarray], masks_b: Sequence[np.ndarray]) -> np.ndarray:
     """Boundary IoU (Cheng et al.): min(mask-IoU, boundary-IoU) por par."""
+    masks_a, masks_b = _to_masks(masks_a), _to_masks(masks_b)
     out = np.zeros((len(masks_a), len(masks_b)))
     for i, ma in enumerate(masks_a):
         for j, mb in enumerate(masks_b):
@@ -69,7 +108,7 @@ def boundary_sim_matrix(masks_a: Sequence[np.ndarray], masks_b: Sequence[np.ndar
 def _masks_to_boxes(masks: Sequence[np.ndarray]) -> np.ndarray:
     boxes = []
     for m in masks:
-        bb = mask_to_bbox(m)
+        bb = mask_to_bbox(_to_mask(m))  # decodifica uma máscara por vez
         if bb is None:
             boxes.append([0, 0, 0, 0])
         else:
@@ -230,13 +269,39 @@ def lvis_federated_ap(
 # --------------------------------------------------------------------------
 # pycocotools (números oficiais: AP_S/M/L)
 # --------------------------------------------------------------------------
+def _coco_rle(m, with_area: bool = False):
+    """Máscara -> RLE COCO (counts str). RLE dict passa direto, sem decodificar."""
+    from pycocotools import mask as mask_utils
+
+    if _is_rle(m):
+        rle = _rle_compressed(m)
+        area = float(mask_utils.area(rle)) if with_area else None
+    else:
+        rle = mask_utils.encode(np.asfortranarray(m.astype(np.uint8)))
+        area = float(m.astype(bool).sum()) if with_area else None
+    out = {"size": [int(rle["size"][0]), int(rle["size"][1])],
+           "counts": rle["counts"].decode("ascii") if isinstance(rle["counts"], bytes) else rle["counts"]}
+    return (out, area) if with_area else out
+
+
+def _image_hw(im: Dict):
+    """(H, W) da imagem: campos explícitos ou o shape/size da primeira máscara."""
+    if im.get("height") and im.get("width"):
+        return int(im["height"]), int(im["width"])
+    for key in ("gt_masks", "dt_masks"):
+        for m in im.get(key) or []:
+            if _is_rle(m):
+                return int(m["size"][0]), int(m["size"][1])
+            return tuple(int(x) for x in np.shape(m)[:2])
+    return None
+
+
 def coco_eval(images: List[Dict], iou_type: str = "bbox", use_mask2box: bool = False) -> Dict:
     """AP/AP50/AP75/AP_S/M/L via pycocotools COCOeval.
 
     iou_type: 'bbox' ou 'segm'. use_mask2box converte máscaras preditas em caixas
     tight antes de avaliar como 'bbox' (comparação segmentador↔detector).
     """
-    from pycocotools import mask as mask_utils
     from pycocotools.coco import COCO
     from pycocotools.cocoeval import COCOeval
 
@@ -251,7 +316,11 @@ def coco_eval(images: List[Dict], iou_type: str = "bbox", use_mask2box: bool = F
     ann_id = 1
     for idx, im in enumerate(images):
         image_id = int(im.get("image_id", idx)) if str(im.get("image_id", idx)).isdigit() else idx
-        gt["images"].append({"id": image_id})
+        img_entry = {"id": image_id}
+        hw = _image_hw(im)
+        if hw is not None:  # COCOeval(segm) lê height/width da imagem (annToRLE)
+            img_entry["height"], img_entry["width"] = hw
+        gt["images"].append(img_entry)
         gboxes = np.asarray(im["gt_boxes"], float).reshape(-1, 4)
         gcats = np.asarray(im["gt_cats"])
         gmasks = im.get("gt_masks")
@@ -266,10 +335,7 @@ def coco_eval(images: List[Dict], iou_type: str = "bbox", use_mask2box: bool = F
                 "iscrowd": 0,
             }
             if iou_type == "segm" and gmasks is not None:
-                rle = mask_utils.encode(np.asfortranarray(gmasks[k].astype(np.uint8)))
-                rle["counts"] = rle["counts"].decode("ascii")
-                ann["segmentation"] = rle
-                ann["area"] = float(gmasks[k].astype(bool).sum())
+                ann["segmentation"], ann["area"] = _coco_rle(gmasks[k], with_area=True)
             ann_id += 1
             gt["annotations"].append(ann)
 
@@ -288,9 +354,7 @@ def coco_eval(images: List[Dict], iou_type: str = "bbox", use_mask2box: bool = F
                 "bbox": [float(x0), float(y0), float(x1 - x0), float(y1 - y0)],
             }
             if iou_type == "segm" and dmasks is not None:
-                rle = mask_utils.encode(np.asfortranarray(dmasks[k].astype(np.uint8)))
-                rle["counts"] = rle["counts"].decode("ascii")
-                d["segmentation"] = rle
+                d["segmentation"] = _coco_rle(dmasks[k])
             dts.append(d)
 
     coco_gt = COCO()
@@ -381,8 +445,10 @@ def trilayer_recall(images: List[Dict], iou_thr: float = 0.75, score_thr: float 
                 hit_box += 1
             if gmasks is not None and dmasks is not None:
                 n_mask += 1
-                if sel.size and max(mask_iou(dmasks[i], gmasks[g]) for i in sel) >= iou_thr:
-                    hit_mask += 1
+                if sel.size:
+                    gm = _to_mask(gmasks[g])  # decodifica só este GT e as dets do par
+                    if max(mask_iou(_to_mask(dmasks[i]), gm) for i in sel) >= iou_thr:
+                        hit_mask += 1
     return {
         "n_objects": n_obj,
         "iou_thr": iou_thr,

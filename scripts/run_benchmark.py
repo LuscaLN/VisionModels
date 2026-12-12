@@ -185,8 +185,12 @@ def apply_condition_with_gt(image_rgb: np.ndarray, cond: str, sample):
     return apply_condition(image_rgb, cond, sample.image_id), None
 
 
-def rescale_gt(boxes_xyxy: np.ndarray, masks: Optional[List[np.ndarray]], override: dict):
-    """GT -> grade reduzida da ablação `resolution_native` (caixas × escala; máscaras por área ≥ 0,5)."""
+def rescale_gt(boxes_xyxy: np.ndarray, masks: Optional[List], override: dict):
+    """GT -> grade reduzida da ablação `resolution_native` (caixas × escala; máscaras por área ≥ 0,5).
+
+    Máscaras podem ser bool HxW (-> bool) ou RLE dicts (-> RLE): no caso RLE cada
+    máscara é decodificada, reescalada e re-codificada uma por vez (RAM O(1 máscara)).
+    """
     import cv2
 
     sx, sy = override["scale"]
@@ -194,8 +198,11 @@ def rescale_gt(boxes_xyxy: np.ndarray, masks: Optional[List[np.ndarray]], overri
     b = np.asarray(boxes_xyxy, np.float32).reshape(-1, 4) * np.asarray([sx, sy, sx, sy], np.float32)
     if masks is None:
         return b, None
-    out = [cv2.resize(m.astype(np.float32), (int(nw), int(nh)), interpolation=cv2.INTER_AREA) >= 0.5
-           for m in masks]
+
+    def _rs(m):
+        return cv2.resize(m.astype(np.float32), (int(nw), int(nh)), interpolation=cv2.INTER_AREA) >= 0.5
+
+    out = [_encode_rle(_rs(_decode_rle(m))) if isinstance(m, dict) else _rs(m) for m in masks]
     return b, out
 
 
@@ -298,6 +305,12 @@ def run_condition_shard(
 # Métricas de uma condição (a partir do cache + GT)
 # --------------------------------------------------------------------------
 def _build_eval_images(bundle, prompts_cat_ids: List[int], cache_path: Path, shard_ids: set) -> List[Dict]:
+    """Imagens no formato de `metrics_det_seg`, com máscaras mantidas como RLE dicts.
+
+    NÃO decodifica máscaras aqui: decodificar ~100 dets + GT de milhares de imagens
+    (HxW bool cada) estourava a RAM (job #5828, OOM em 32 GB). As métricas decodificam
+    sob demanda por imagem×categoria (`metrics_det_seg._to_mask`).
+    """
     preds_by_img = {}
     for rec in cache_io.read_jsonl_zst(cache_path):
         preds_by_img[rec["image_id"]] = rec
@@ -323,12 +336,7 @@ def _build_eval_images(bundle, prompts_cat_ids: List[int], cache_path: Path, sha
             dt_boxes, dt_scores = dt_boxes[valid], dt_scores[valid]
             dt_masks = None
             if rec.get("masks_rle") is not None and bundle.has_masks:
-                from pycocotools import mask as mu
-                decoded = []
-                for r in [rec["masks_rle"][j] for j in np.where(valid)[0]]:
-                    rr = {"size": r["size"], "counts": r["counts"].encode("ascii")}
-                    decoded.append(mu.decode(rr).astype(bool))
-                dt_masks = decoded
+                dt_masks = [rec["masks_rle"][j] for j in np.where(valid)[0]]   # RLE (lazy)
         im = {
             "image_id": s.image_id,
             "gt_boxes": s.gt_boxes_xyxy,
@@ -344,11 +352,7 @@ def _build_eval_images(bundle, prompts_cat_ids: List[int], cache_path: Path, sha
         if override.get("kind") == "occlusion":
             gt_rles = override["masks_rle"]          # segmentação contra M_vis; caixa segue amodal
         if bundle.has_masks and gt_rles is not None and dt_masks is not None:
-            gmasks = []
-            for r in gt_rles:
-                if r is None:
-                    gmasks = None; break
-                gmasks.append(_decode_rle(r))
+            gmasks = None if any(r is None for r in gt_rles) else list(gt_rles)   # RLE (lazy)
             if gmasks is not None:
                 im["gt_masks"] = gmasks
                 im["dt_masks"] = dt_masks
