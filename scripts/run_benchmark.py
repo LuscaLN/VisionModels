@@ -304,16 +304,33 @@ def run_condition_shard(
 # --------------------------------------------------------------------------
 # Métricas de uma condição (a partir do cache + GT)
 # --------------------------------------------------------------------------
-def _build_eval_images(bundle, prompts_cat_ids: List[int], cache_path: Path, shard_ids: set) -> List[Dict]:
+def _build_eval_images(bundle, prompts_cat_ids: List[int], cache_path, shard_ids: set,
+                       stats: Optional[Dict] = None) -> List[Dict]:
     """Imagens no formato de `metrics_det_seg`, com máscaras mantidas como RLE dicts.
 
     NÃO decodifica máscaras aqui: decodificar ~100 dets + GT de milhares de imagens
     (HxW bool cada) estourava a RAM (job #5828, OOM em 32 GB). As métricas decodificam
     sob demanda por imagem×categoria (`metrics_det_seg._to_mask`).
+
+    `cache_path` pode ser um caminho OU uma sequência de caminhos (caches de shards de
+    um run particionado, unidos aqui — `scripts/eval_phase3_caches.py`). Se `stats` for
+    um dict, recebe `n_records`, `n_duplicates` e `n_matched` (imagens de `shard_ids`
+    com predição no cache) para auditoria de completude.
     """
+    paths = [cache_path] if isinstance(cache_path, (str, Path)) else list(cache_path)
     preds_by_img = {}
-    for rec in cache_io.read_jsonl_zst(cache_path):
-        preds_by_img[rec["image_id"]] = rec
+    n_records = n_dup = 0
+    for p in paths:
+        for rec in cache_io.read_jsonl_zst(p):
+            n_records += 1
+            if rec["image_id"] in preds_by_img:
+                n_dup += 1
+            preds_by_img[rec["image_id"]] = rec
+    if stats is not None:
+        stats["n_records"] = n_records
+        stats["n_duplicates"] = n_dup
+        stats["n_matched"] = sum(1 for s in bundle.samples
+                                 if s.image_id in shard_ids and s.image_id in preds_by_img)
 
     images = []
     for s in bundle.samples:
@@ -364,8 +381,10 @@ def _build_eval_images(bundle, prompts_cat_ids: List[int], cache_path: Path, sha
     return images
 
 
-def compute_condition_metrics(bundle, prompts_cat_ids: List[int], cache_path: Path, shard_ids: set) -> Dict:
-    images = _build_eval_images(bundle, prompts_cat_ids, cache_path, shard_ids)
+def compute_condition_metrics(bundle, prompts_cat_ids: List[int], cache_path, shard_ids: set,
+                              stats: Optional[Dict] = None) -> Dict:
+    """Métricas de uma condição; `cache_path` = caminho ou lista de caminhos (shards)."""
+    images = _build_eval_images(bundle, prompts_cat_ids, cache_path, shard_ids, stats=stats)
     out: Dict = {"n_images": len(images)}
 
     if getattr(bundle, "eval_protocol", "ap") == "trilayer_recall":
